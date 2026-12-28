@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+bin/
+practice-*/
+practice-season-1/
+out/
+out-spot-pair/
+out-spot-pair-*/
+out-spot-basket/
+out-spot-basket-*/
+.env
+*.env
+*.log
+*.key
+.DS_Store
