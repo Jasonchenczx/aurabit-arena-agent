@@ -1,22 +1,72 @@
-"""Arena paper v1 stateless safety core.
+"""Barbell risk-budget shell, v2.4 SHADOW candidate (research only, not the hosted entry).
 
-One UTF-8 JSON snapshot on stdin, one JSON decision on stdout. Standard library only,
-Decimal throughout, no state between calls, no disk or network access, and nothing but the
-decision on stdout.
+Evolved from v2.3 FINAL (paper_v2_barbell.py, sha256 87d022ec...), which stays frozen as the gated
+fallback. Everything v2.4 adds is OFF by default, so with the shipped switches this file decides
+exactly as v2.3 does:
 
-What `python3 -IB paper.py` does in production:
-  * It never opens risk. No frozen evidence table ships in this file, so every engine reports
-    `unavailable`, and the last gate before stdout refuses any target that adds exposure.
-  * Empty book: {"targets": []}.
-  * Held book: an exact copy of every holding, or a `reduce_only` decision when drawdown
-    tiers, caps, or missing prices call for one.
-  * No legal safe decision: non-zero exit with empty stdout.
+  * X3_REV   reverse proxy carry: long a Binance perpetual, short the IBKR proxy priced from it,
+             while the perpetual's funding pays the long. Zero basis by construction.
+  * ROOF     cross-section on the ratio of a coin's two Binance spot volumes (USDC over USDT).
+  * DD_BUDGET  a ceiling on total gross from the room left above the line, met on the equity
+             left after the cost of the cut itself; no tolerance on the way down.
+  * SEED     a $20 holding so that an otherwise empty account still counts as invested.
 
-Entries exist only as pure functions (candidate / plan with an in-process FrozenEvidence
-object) so they can be unit tested. Nothing read from stdin can supply evidence or thresholds.
+Two things differ from v2.3 whatever the switches, and only where v2.3 could not be exact:
+  * the line, the ladder levels and the cost margin are compared in the parser's own precision,
+    so they are exact to the 96th decimal the parser reads (v2.3: about 70 at this account size);
+  * X3_REV reads a funding interval strictly (see STRICT_INTERVAL_CLOCK); the other engines
+    read it as v2.3 did.
+
+The v2.3 text follows unchanged.
+
+Barbell risk-budget shell, prototype v2.3 "B50, live-hardened".
+
+One UTF-8 JSON snapshot on stdin, one JSON decision on stdout; standard library only, Decimal
+for every amount, no state between calls, no disk, no network, no secrets.
+
+What is new against the gated v1 core (whose parsing, 0.2.8 cost model, mode validators and
+encoder are reused here unchanged):
+
+  * Budgets by engine inside one total. Default "B50": 50% of post-cost equity in all, X2
+    cross-section 35%, X1A dislocation pairs 15% (it may stretch to 25% with room others are not
+    entitled to), X3 anchor and X4 trend switched off. BUDGET_B85 keeps the wider Wave 2 barbell
+    for comparison runs.
+  * No new position unless the whole book could still be closed in one step from the lock level
+    without the exit cost eating the 55 bp that separate it from the line.
+  * A drawdown ladder with room to breathe: 1.00% yellow, 1.60% orange, 2.15% red, 2.45% lock.
+  * Every engine has its OWN pause switch (its own drawdown level and its own open-loss stop), so
+    a losing trend sleeve cannot lock a market-neutral sleeve out.
+  * Hold exact quantity: a holding is copied to the digit until an engine exits it, the ladder
+    cuts it, or it drifts 15% past a cap. Nothing is resized hour by hour.
+  * Stateless hysteresis: open above one threshold, keep above a lower one, judged only from
+    the positions in the snapshot.
+  * Every cost the shell chooses to pay, entry or exit, is charged exactly before it is sent,
+    and none may carry the account across the 97% line.
+
+v2.2, after the first live fills on the external account:
+
+  * X1A puts new exposure only on a Binance contract paired with a NATIVE Hyperliquid perpetual
+    on a crypto underlying: no HIP-3 dex leg (xyz:, io:, para:, any other prefix), no -us / -kr
+    style underlying, both legs at least $5M of 24h volume, the two prices within 1.2% of each
+    other, the Binance funding interval known. Of two Binance contracts on one underlying the
+    USDT one is taken, then the larger volume; never the alphabetically first. (The platform's
+    "thin" flag only means under $50M a day; refusing on it is a switch, off by default.)
+  * X1A builds a pair over several hours: at most 12 bp of impact a step, 8% of equity a pair,
+    exact hold once a leg is within 90% of its target. On the way out below the red level no
+    step moves either leg more than 12 bp either, the last one included.
+  * X2 starts at once when it holds nothing; with one leg on it keeps to its six-hour grid.
+  * An unknown Binance funding interval never opens anything. The settlement-hour guess is off.
+  * Account amounts are read exactly to 96 decimals; quotes up to 50 s old may be opened on.
+
+v2.3 adds X5 (off by default): the same cross-section frame as X2, ordered by one exact Decimal
+ratio, Hyperliquid 24h volume over Binance 24h volume. It needs no funding interval.
+
+ENGINE_CONFIG below is the whole switchboard. Set every "enabled" to False for the safe mode:
+the shell then only holds pairs, closes lone legs and follows the ladder.
 """
 
 import json
+import math
 import re
 import sys
 from decimal import ROUND_DOWN, Context, Decimal, InvalidOperation, localcontext
@@ -29,51 +79,231 @@ BP = D(10000)
 MAX_OUTPUT_BYTES = 1_048_576
 MAX_TARGETS = 3_100
 MAX_INPUT_BYTES = 64 * 1024 * 1024
+MAX_MODEL_REQUEST_BYTES = 4096
 QUOTE_MAX_AGE_MS = 60_000
-ENTRY_MAX_AGE_MS = 15_000
+ENTRY_MAX_AGE_MS = 50_000
 ENTRY_MAX_SKEW_MS = 3_000
 HOUR_MS = 3_600_000
 DAY_MS = 86_400_000
 
-# Risk limits, all relative to post-cost equity E'.
-BUFFER_RATIO = D("0.9775")
-GROSS_CAP = D("0.10")
-UNDERLYING_CAP = D("0.02")
-VENUE_CAP = D("0.05")
-PERMANENT_CAP = D("0.10")
-MAX_ADD_IMPACT_BP = D(2)
-# Drawdown tiers (0.75% / 1.25% / 1.75%). On reaching 0.75% every reducible group is cut by
-# TIER_CUT on each call; from 1.25% gross is also brought to 5%; from 1.75% the book is closed.
-TIER_GROSS_CAP = (D("0.10"), D("0.10"), D("0.05"), ZERO)
-TIER_CUT = (ZERO, D("0.25"), D("0.25"), ONE)
-# Share of each reducible group cut per call while a holding has no usable price.
+# ---- budgets: shares of post-cost equity, gross -------------------------------------------
+BUDGET_B50 = {"total": D("0.50"), "anchor": D("0.45"), "alpha": D("0.50")}
+BUDGET_B85 = {"total": D("0.85"), "anchor": D("0.45"), "alpha": D("0.40")}   # Wave 2 barbell, comparison only
+BUDGET = BUDGET_B50
+GROSS_BUFFER = D("0.98")          # sum |qty * mark| <= 0.98 * E', inside the platform's 1.0 * E'
+VENUE_CAP = D("0.60")
+DRIFT_BAND = D("1.15")            # a HELD position is trimmed only once it is 15% past a cap
+SIZING_MARGIN = D("0.98")
+MIN_LEG_USD = D(500)
+
+# ---- drawdown ladder (bp of the peak) ---------------------------------------------------
+YELLOW_BP, ORANGE_BP, RED_BP, LOCK_BP = 100, 160, 215, 245
+ORANGE_CUT = D("0.5")             # alpha is halved on every call while orange
+RED_GROSS_CAP = D("0.20")         # what may remain while red, anchor only
+LINE = D("0.97")
+LINE_MARGIN = D("0.0002")         # costs we choose to pay should leave 2 bp of the peak above the line
+LOCK_BUFFER = D(300 - LOCK_BP) / 10000      # 55 bp of the peak between the lock level and the line
 DEGRADED_CUT = D("0.10")
-SCALE_MARGIN = D("0.999")
-# Synchronous slices of the requested cut that the whole-book fee check may fall back to.
+
+# ---- pre-entry stressed-exit check --------------------------------------------------------
+STRESS_EXIT_K_MULT = D(4)         # the exit is priced as if 24h volume had fallen 75%
+EXIT_BUDGET_SHARE = D("0.5")      # a sliced exit plans to spend at most half of what is left above the line
+EXIT_RESERVE = (LOCK_BUFFER - LINE_MARGIN) * (1 - EXIT_BUDGET_SHARE)   # 26.5 bp of the peak a planned exit leaves above the line
+
+# ---- exits ------------------------------------------------------------------------------
 SLICE_GRID = tuple(D(x) for x in ("1", "0.9", "0.8", "0.75", "0.7", "0.6", "0.5", "0.4", "0.3", "0.25", "0.2", "0.1"))
 SLICE_GRID_FINE = (D("0.05"), D("0.02"), D("0.01"))
-SIZING_MARGIN = D("0.98")
-K_MAX = D(2000)  # documented clamp; used when a reduction leg carries no impact coefficient
-MAX_REDUCE_OFFSET_BP = D(250)  # larger exits are sliced over several calls
+K_MAX = D(2000)
+MAX_REDUCE_OFFSET_BP = D(250)
 QTY_STEP = D("0.000001")
-MIN_EDGE_BP = D(5)
-ENGINE_PRIORITY = ("D", "A", "B", "C")
-DISABLED_ENGINES = ("E",)
-# Engines whose signal rests on predicted funding. An unknown prediction on either leg (for
-# instance the seconds around an hourly settlement) blocks their entries and nothing else.
-PREDICTION_ENGINES = ("B", "C")
 
-# Stress parameters. 500 bp, 12% and 75% come from the brief; the funding charge and the
-# size of the two-sided dislocation are this file's placeholders and are named as such.
-STRESS_BASIS = D("0.05")
-STRESS_VENUE = D("0.12")
-STRESS_OPPOSITE = D("0.05")
-STRESS_LIQUIDITY_K_MULT = D(4)
-STRESS_FUNDING = D("0.005")
-STRESS_MISSED_EXITS = 2
-STRESS_SHOCKS = ("basis", "venue", "opposite", "settle", "miss2", "exit")
+# ---- optional two-round model hook: off, so a missing model can never stall a round ------
+MODEL_HOOK_ENABLED = False
+MODEL_CHOICES = ("risk_on", "risk_off")
+
+# ---- the switchboard --------------------------------------------------------------------
+# budget       share of equity this engine may hold, gross (budget_max: how far it may stretch
+#              into room that the other engines are not entitled to at the moment)
+# name_cap     gross per underlying, all legs together, share of equity
+# pause_new_dd_bp  this engine opens nothing new once drawdown reaches this level
+# loss_budget  a trade is closed once its open loss reaches this share of equity (when the
+#              snapshot carries entry prices or unrealised PnL); engine_stop pauses the engine
+# gap_stress   same-direction gap charged before entry on the engine's unhedged legs
+ENGINE_ORDER = ("SEED", "X3", "X3_REV", "X1A", "X4", "X5", "ROOF", "X2")
+SINGLE_LEG_ENGINES = ("X5", "ROOF", "X2")      # all hold lone Binance perpetuals; see X2CrossSection.claims
+ENGINE_CONFIG = {
+    "X3": dict(enabled=False, sleeve="anchor", budget=0.45, name_cap=0.12, pause_new_dd_bp=ORANGE_BP,
+               loss_budget=0.003, engine_stop=0.006, max_impact_bp=5.0, max_new=8,
+               open_bp=0.5, hold_bp=-0.5, open_without_prediction=False, allow_short_proxy=False,
+               min_volume_usd=5000000.0),     # open_bp / hold_bp: funding of the mapped perpetual in bp an hour
+    # X1A names its two size limits its own way; the adapter maps them onto name_cap / max_impact_bp:
+    #   per_pair_cap  both legs of one pair together, share of equity (8% = $400k a leg at $10M)
+    #   step_imp_bp   impact one hourly step may cause on the thinner leg, building or leaving
+    #   tot_imp_bp    impact a whole leg may represent at today's k (binds only on thin names)
+    "X1A": dict(enabled=True, sleeve="alpha", budget=0.15, budget_max=0.25, pause_new_dd_bp=ORANGE_BP,
+                loss_budget=0.003, engine_stop=0.006, max_new=3,
+                open_bp_h=1.0, hold_bp_h=0.3, horizon_h=24.0, stop_frac=0.075, unknown_benefit_h=8.0,
+                per_pair_cap=0.08, step_imp_bp=12.0, tot_imp_bp=50.0, hold_frac=0.90, min_step_usd=10000.0,
+                gradual_exit=True, allow_thin=True, min_volume_usd=5000000.0, max_entry_basis_bp=120.0,
+                exit_ineligible=False),
+    "X4": dict(enabled=False, sleeve="alpha", budget=0.10, name_cap=0.04, pause_new_dd_bp=YELLOW_BP,
+               loss_budget=0.003, engine_stop=0.006, max_impact_bp=10.0, max_new=2, max_names=4, gap_stress=0.12,
+               z_open=1.5, z_hold=0.5, risk_bp=10.0, stop_vols=2.0, min_frames=16, min_span_h=20.0,
+               venues=("binance", "hyperliquid")),
+    "X2": dict(enabled=False, sleeve="alpha", budget=0.35, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+               loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
+               phase=0, tails=True, exclude_diff_bp_h=1.0, basis_max_bp=500.0, cold_start=True, allow_thin=True),
+    # X5: long the 10 names Hyperliquid trades most relative to Binance, short the 10 it trades least.
+    #   shrink        size limit falls with funding and basis magnitude, as in X2 (False: equal weight)
+    #   min_leg_usd   a new leg smaller than this is not opened
+    "X5": dict(enabled=True, sleeve="alpha", budget=0.10, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+               loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
+               phase=0, shrink=True, min_leg_usd=10000.0, min_volume_usd=0.0,
+               exclude_diff_bp_h=1.0, basis_max_bp=500.0, cold_start=True, allow_thin=True),
+    # ---- v2.4 shadow engines, all off -------------------------------------------------------
+    # X3_REV: long Binance perpetual / short its IBKR proxy while funding pays the long.
+    #   open_net_bp_h  funding in bp an hour AFTER the round trip is spread over horizon_h
+    #   hold_bp_h      a pair is kept while the raw funding is at least this, bp an hour
+    "X3_REV": dict(enabled=False, sleeve="anchor", budget=0.16, pause_new_dd_bp=ORANGE_BP,
+                   loss_budget=0.003, engine_stop=0.006, max_new=2,
+                   open_net_bp_h=1.0, hold_bp_h=0.3, horizon_h=24.0,
+                   per_pair_cap=0.08, step_imp_bp=12.0, tot_imp_bp=50.0, hold_frac=0.90, min_step_usd=10000.0,
+                   gradual_exit=True, min_volume_usd=5000000.0),
+    # ROOF: u = ln((USDC spot volume / USDT spot volume) / center); score = min(u, -right_slope * u).
+    #   Long the 10 highest scores, short the 10 lowest, on the USDT perpetual, equal weight, once a day.
+    #   max_volume_age_h  all three volumes must carry one volume_end_ms no older than this
+    "ROOF": dict(enabled=True, sleeve="alpha", budget=0.15, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+                 loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
+                 phase=2, period_h=24, min_leg_usd=10000.0, center=0.10, right_slope=0.25, max_volume_age_h=26,
+                 exclude_diff_bp_h=1.0, cold_start=True, allow_thin=True),
+    # SEED: one tiny long so that an account with nothing else on still accrues invested time.
+    "SEED": dict(enabled=True, sleeve="anchor", budget=0.0001, name_cap=0.0001, pause_new_dd_bp=LOCK_BP,
+                 loss_budget=1.0, engine_stop=1.0, max_impact_bp=1.0, max_new=1,
+                 instrument="binance:BTCUSDT", usd=20.0, max_usd=100.0),
+}
+
+# ---- drawdown budget: a ceiling on total gross from the room left above the line -------------
+# gross / equity <= max(0, (1 - line * peak / equity - reserve) / stress)
+# At the peak that is 28.4% of equity; 18.1% at a 1% drawdown; 7.6% at 2%; nothing from 2.7%.
+# On the way DOWN there is no tolerance: the book is cut until, measured on the equity left
+# after the cost of that very cut (E' = E - cost(old, target)),
+#     gross(target) <= max(0, min(total budget * E', ((1 - reserve) * E' - line * peak) / stress))
+# On the way UP there is a dead band, so a book cut this hour is not rebuilt the next:
+#   regrow_min      nothing is added while less than this share of equity is free under the ceiling
+#   solve_steps     fixed-point steps before the search falls back to bisection
+#   respect_step_cap  an engine that leaves in capped steps (X1A, X3_REV) keeps its cap below the
+#                   red level; a book that cannot get under the ceiling that way is reported "over"
+#   exempt_sleeves  sleeves left out of the ceiling, e.g. ("anchor",) for zero-basis pairs
+DD_BUDGET = dict(enabled=True, line=0.97, reserve=0.003, stress=0.095, regrow_min=0.035, solve_steps=12,
+                 respect_step_cap=True, exempt_sleeves=())
+
+# ---- Binance funding intervals --------------------------------------------------------------
+INTERVAL_MODULO_FALLBACK = False  # layer 3 below is OFF: an interval comes from signals or the table, or is unknown
+# Binance moves contracts between intervals (three share perpetuals went 8h -> 1h -> 8h within
+# four days of December). A table entry is a past observation; the next settlement time in the
+# quote is the only fresh evidence a stateless process has. In STRICT reading a table entry is
+# used only when that evidence rules out every LONGER interval the venue uses: read too short,
+# a per-period rate is overstated by the ratio of the two (1h for 8h: eight times). So a 1h
+# entry is usable while the next settlement is not on a 4h boundary, a 4h entry while it is not
+# on an 8h boundary, an 8h entry whenever it is not contradicted; otherwise only a signal will do.
+# X3_REV always reads strictly. The switch extends it to every engine (off: v2.3 behaviour).
+STRICT_INTERVAL_CLOCK = False
+INTERVAL_CANDIDATES = (1, 4, 8)   # the intervals found on the venue (all 834 contracts of the table)
+# Exact Binance contract symbols by settlement interval. Source: codex2_x2_x3/bn_intervals_verified.json
+# (sha256 6af445562b97060d..., taken 2026-12-28T04:35Z from Binance fundingInfo + exchangeInfo,
+# cross-checked there against BAPI and the DSH radar). A snapshot: intervals do change.
+# A symbol in none of the three lists has an UNKNOWN interval; it is never assumed to be 8h.
+_BN_1H = (
+    "BIGTIMEUSDT BTWUSDT DIAUSDT DYMUSDT KORUUSDC KORUUSDT MOVEUSDT NVDLUSDT NVDUSDT OUSDT SKDDUSDT SKUUUSDT "
+    "SOXLUSDC SOXLUSDT SOXSUSDT"
+).split()
+_BN_4H = (
+    "0GUSDT 1000000MOGUSDT 1000BONKUSDC 1000BONKUSDT 1000CATUSDT 1000CHEEMSUSDT 1000RATSUSDT 1000SATSUSDT 100"
+    "0XECUSDT 1MBABYDOGEUSDT 2ZUSDT 4USDT ACEUSDT ACTUSDT ACUUSDT ADAUSDC AEROUSDT AEVOUSDT AGTUSDT AIAUSDT A"
+    "IGENSYNUSDT AINUSDT AIOTUSDT AIOUSDT AIXBTUSDT AKEUSDT AKTUSDT ALCHUSDT ALICEUSDT ALLOUSDT ALPINEUSDT AL"
+    "TUSDT ANIMEUSDT ANKRUSDT API3USDT APRUSDT ARCUSDT ARIAUSDT ARKUSDT ARXUSDT ASRUSDT ASTERUSDT ATHUSDT ATU"
+    "SDT AUCTIONUSDT AUSDT AVAAIUSDT AVAUSDT AVNTUSDT AWEUSDT AXLUSDT AXSUSDT AZTECUSDT B2USDT BABYUSDT BANAN"
+    "AS31USDT BANANAUSDT BANKUSDT BANUSDT BARDUSDT BASEDUSDT BASUSDT BBUSDT BEAMXUSDT BEATUSDT BERAUSDT BILLU"
+    "SDT BIOUSDC BIOUSDT BIRBUSDT BLESSUSDT BLUAIUSDT BLURUSDT BMTUSDT BOMEUSDC BOMEUSDT BRETTUSDT BREVUSDT B"
+    "ROCCOLI714USDT BROCCOLIF3BUSDT BRUSDT BSBUSDT BSVUSDT BTRUSDT BULLAUSDT BUSDT BYDUSDT BZUSDT CAKEUSDT CA"
+    "PUSDT CARVUSDT CATIUSDT CCUSDT CETUSUSDT CFGUSDT CGPTUSDT CHILLGUYUSDT CHIPUSDT CLANKERUSDT CLOUSDT CLUS"
+    "DT COAIUSDT COLLECTUSDT COOKIEUSDT COPPERUSDT COTIUSDT COWUSDT CROSSUSDT CSOPSAMSUNG2LUSDT CSOPSKHYNIX2L"
+    "USDT CTKUSDT CTRUSDT CTUSDT CUSDT CVCUSDT CVXUSDT CXMTUSDT CYBERUSDT CYSUSDT DATAIPUSDC DATAIPUSDT DEEPU"
+    "SDT DEXEUSDT DODOXUSDT DOGSUSDT DOLOUSDT DOODUSDT DOSUSDT DRIFTUSDT DUSKUSDT EDENUSDT EDGEUSDT EIGENUSDT"
+    " ELSAUSDT ENAUSDC ENAUSDT ENJUSDT ENSOUSDT ERAUSDT ESPORTSUSDT ESPUSDT ETHFIUSDC ETHFIUSDT ETHWUSDT EULU"
+    "SDT EVAAUSDT FARTCOINUSDT FFUSDT FHEUSDT FIDAUSDT FIGHTUSDT FLOCKUSDT FLOWUSDT FLUIDUSDT FLUXUSDT FOGOUS"
+    "DT FOLKSUSDT FORMUSDT FRAXUSDT FUSDT GASUSDT GENIUSUSDT GIGADEVUSDT GIGGLEUSDT GLMUSDT GMTUSDT GOATUSDT "
+    "GPSUSDT GRAMUSDT GRASSUSDT GRIFFAINUSDT GRVTUSDT GTCUSDT GUNUSDT GUSDT GWEIUSDT HAEDALUSDT HANAUSDT HANM"
+    "IUSDT HBARUSDC HEMIUSDT HIVEUSDT HK0625USDT HK0700USDT HK0992USDT HK1810USDT HK1888USDT HMSTRUSDT HOLOUS"
+    "DT HOMEUSDT HOTUSDT HUMAUSDT HUSDT HYPERUSDT HYPEUSDC HYPEUSDT HYUNDAIUSDT ICNTUSDT IDOLUSDT IDUSDT ILVU"
+    "SDT IMXUSDT INITUSDT INUSDT INXUSDT IOSTUSDT IOTXUSDT IOUSDT IRYSUSDT JCTUSDT JDUSDT JELLYJELLYUSDT JSTU"
+    "SDT JTOUSDT JUPUSDT KAIAUSDT KAITOUSDC KAITOUSDT KASUSDT KATUSDT KAVAUSDT KERNELUSDT KGENUSDT KITEUSDT K"
+    "MNOUSDT KODEX200USDT KOMAUSDT KUAISHOUUSDT LABUSDT LAUSDT LAYERUSDT LGELECTRONICSUSDT LIGHTUSDT LINEAUSD"
+    "T LISTAUSDT LITUSDT LPTUSDT LSKUSDT LUMIAUSDT LUNA2USDT MAGICUSDT MAGMAUSDT MANTAUSDT MANTRAUSDT MARSCOI"
+    "NUSDT MASKUSDT MAVIAUSDT MEGAUSDT MEITUANUSDT MELANIAUSDT MEMEUSDT MERLUSDT METISUSDT METUSDT MEUSDT MEW"
+    "USDT MINIMAXUSDT MIRAUSDT MMTUSDT MOCAUSDT MONUSDT MOODENGUSDT MORPHOUSDT MTLUSDT MUBARAKUSDT MUSDT MYXU"
+    "SDT NAORISUSDT NATGASUSDT NAVERUSDT NEIROUSDT NEWTUSDT NIGHTUSDT NILUSDT NMRUSDT NOMUSDT NOTUSDT NXPCUSD"
+    "T OGNUSDT OGUSDT ONDOUSDT ONEUSDT ONGUSDT ONTUSDT ONUSDT OPENUSDT OPGUSDT OPNUSDT ORCAUSDT ORDERUSDT ORD"
+    "IUSDC ORDIUSDT PARTIUSDT PAXGUSDT PENGUUSDC PENGUUSDT PHAROSUSDT PHAUSDT PIEVERSEUSDT PIPPINUSDT PIXELUS"
+    "DT PLAYUSDT PLUMEUSDT POLUSDT POLYXUSDT PONSUSDT POPCATUSDT POPMARTUSDT PORTALUSDT POWERUSDT POWRUSDT PR"
+    "EDICTUSDT PRLUSDT PROMUSDT PROVEUSDT PUMPUSDT PUNDIXUSDT PYTHUSDT QUSDT RAREUSDT RAVEUSDT RAYSOLUSDT REC"
+    "ALLUSDT REDUSDT RENDERUSDT RESOLVUSDT REUSDT REZUSDT RIFUSDT RIVERUSDT RLCUSDT ROBOUSDT RONINUSDT RPLUSD"
+    "T RVNUSDT SAFEUSDT SAGAUSDT SAHARAUSDT SAMSUNGEMUSDT SAMSUNGUSDT SANTOSUSDT SAPIENUSDT SCRUSDT SENTUSDT "
+    "SHELLUSDT SIGNUSDT SIRENUSDT SKHYNIXUSDT SKLUSDT SKRUSDT SKYAIUSDT SKYUSDT SLPUSDT SLXUSDT SOLVUSDT SOMI"
+    "USDT SONICUSDT SOONUSDT SOPHUSDT SPACEUSDT SPKUSDT SPORTFUNUSDT SPXUSDT SQDUSDT STABLEUSDT STARUSDT STBL"
+    "USDT STEEMUSDT STOUSDT STRKUSDT SUNUSDT SUPERUSDT SUSDT SWARMSUSDT SXTUSDT SYNUSDT SYRUPUSDT TACUSDT TAG"
+    "USDT TAIKOUSDT TAKEUSDT TAOUSDT TAUSDT TENCENTUSDT THEUSDT TIAUSDC TIAUSDT TLMUSDT TNSRUSDT TOSHIUSDT TO"
+    "WNSUSDT TRADOORUSDT TRBUSDT TREEUSDT TRIAUSDT TRUMPUSDC TRUMPUSDT TRUSTUSDT TRUTHUSDT TSTUSDT TURBOUSDT "
+    "TURTLEUSDT TUSDT TUTUSDT TWTUSDT UAIUSDT UBUSDT UMAUSDT UNITREEUSDT USELESSUSDT USTCUSDT USUALUSDT USUSD"
+    "T VANAUSDT VELVETUSDT VIRTUALUSDT VTHOUSDT VVVUSDT WALUSDT WAXPUSDT WCTUSDT WETUSDT WIFUSDC WIFUSDT WLFI"
+    "USDC WLFIUSDT WUSDT XAGUSDC XAGUSDT XAIUSDT XANUSDT XAUTUSDT XAUUSDC XAUUSDT XIAOMIUSDT XNYUSDT XPDUSDT "
+    "XPINUSDT XPLUSDT XPTUSDT XTZUSDT YBUSDT YGGUSDT ZAMAUSDT ZBTUSDT ZECUSDC ZEREBROUSDT ZESTUSDT ZETAUSDT Z"
+    "HIPUUSDT ZHONGJIUSDT ZILUSDT ZKCUSDT ZKPUSDT ZKUSDT ZORAUSDT ZROUSDT ZRXUSDT \u54c8\u57fa\u7c73USDT \u5e01"
+    "\u5b89\u4eba\u751fUSDT \u6211\u8e0f\u9a6c\u6765\u4e86USDT \u725b\u6765USDT \u9f99\u867eUSDT"
+).split()
+_BN_8H = (
+    "1000FLOKIUSDT 1000LUNCUSDT 1000PEPEUSDC 1000PEPEUSDT 1000SHIBUSDC 1000SHIBUSDT 1INCHUSDT AAOIUSDT AAPLUS"
+    "DT AAVEUSDC AAVEUSDT ABBVUSDT ACHUSDT ACNUSDT ADAUSDT ADBEUSDT AGLDUSDT AGPUUSDT AKAMUSDT ALABUSDT ALGOU"
+    "SDT ALLUSDT AMATUSDT AMCUSDT AMDLUSDT AMDUSDT AMGNUSDT AMZNUSDT ANDDUSDT ANETUSDT ANTUSDT ANUUUSDT APEUS"
+    "DT APLDUSDT APPUSDT APTUSDT ARBUSDC ARBUSDT ARKMUSDT ARMUSDT ARPAUSDT ARTYUSDT ARUSDT ASEUSDT ASMLUSDT A"
+    "STRUSDT ASTSUSDT ATOMUSDT AVAXUSDC AVAXUSDT AVGOUSDT AXTIUSDT BABAUSDT BACUSDT BANDUSDT BATUSDT BBXUSDT "
+    "BCHUSDC BCHUSDT BELUSDT BEUSDT BICOUSDT BITOUSDT BMNRUSDT BNBUSDC BNBUSDT BNCUSDT BNTUSDT BOTUSDT BRKBUS"
+    "DT BSPUSDT BTCDOMUSDT BTCU BTCUSD1 BTCUSDC BTCUSDT BWETUSDT BXUSDT C98USDT CATUSDT CBRSUSDT CCJUSDT CEGU"
+    "SDT CELOUSDT CELRUSDT CFXUSDT CHRUSDT CHZUSDT CIENUSDT CKBUSDT COHRUSDT COINUSDT COMPUSDT COSTUSDT CRCLU"
+    "SDT CRDOUSDT CRMLUSDT CRMUSDT CRVUSDC CRVUSDT CRWDUSDT CRWVUSDT CSCOUSDT CTSIUSDT CVNAUSDT CYPHUSDT DAMD"
+    "USDT DASHUSDT DDOGUSDT DELLUSDT DISUSDT DJTUSDT DKNGUSDT DOGEUSDC DOGEUSDT DOTUSDT DRAMUSDT DYDXUSDT EBA"
+    "YUSDT EDUUSDT EGLDUSDT EIDOUSDT ENSUSDT EQTUSDT ETCUSDT ETHBTC ETHU ETHUSD1 ETHUSDC ETHUSDT ETNUSDT EURU"
+    "SDUSDC EWJUSDT EWTUSDT EWYUSDT EWZSUSDT EWZUSDT FETUSDT FILUSDC FILUSDT FLEXUSDT FLNCUSDT FOXCONNUSDT FR"
+    "HCUSDT FTNTUSDT FWDIUSDT GALAUSDT GBPUSDUSDC GDXUSDT GEVUSDT GLWUSDT GMEUSDT GMXUSDT GOOGLUSDT GPROUSDT "
+    "GRTUSDT GSUSDT GTLBUSDT HBARUSDT HDUSDT HIMSUSDT HOODUSDT HPEUSDT HUTUSDT IBITUSDT IBKRUSDT IBMUSDT ICPU"
+    "SDT IGVUSDT INJUSDT INTCUSDC INTCUSDT INTWUSDT IONQUSDT IOTAUSDT IRENUSDT IVVUSDT IWMUSDT JASMYUSDT JNJU"
+    "SDT JOEUSDT JPMUSDT KLACUSDT KNCUSDT KOUSDT KSMUSDT KSTRUSDT LDOUSDT LINKUSDC LINKUSDT LITEUSDT LLYUSDT "
+    "LQTYUSDT LRCXUSDT LTCUSDC LTCUSDT LYTEUSDT MANAUSDT MARAUSDT MAVUSDT MCDUSDT MDBUSDT MDTUSDT MEDIATEKUSD"
+    "T MELIUSDT METAUSDT MINAUSDT MOONSHOTUSDT MPUSDT MRKUSDT MRNAUSDT MRVLUSDT MSFTUSDT MSTRUSDT MSTUUSDT MU"
+    "USDC MUUSDT MUUUSDT MVLLUSDT NBISUSDT NEARUSDC NEARUSDT NEOUSDC NEOUSDT NETUSDT NFLXUSDT NIOUSDT NKEUSDT"
+    " NOKUSDT NOWUSDT NUUSDT NVDAUSDC NVDAUSDT NVOUSDT OKLOUSDT ONDSUSDT OPENAIUSDT OPUSDT ORCLUSDT OURAUSDT "
+    "OXYUSDT PANWUSDT PATHUSDT PAYPUSDT PDDUSDT PENDLEUSDT PENGUSDT PEOPLEUSDT PFEUSDT PLTRUSDT PYPLUSDT QCOM"
+    "USDT QNTUSDT QNTXUSDT QQQUSDT QTUMUSDT RAMUSDT RBLXUSDT RDDTUSDT RDWUSDT RIVNUSDT RKLBUSDT ROSEUSDT RSRU"
+    "SDT RUMUSDT RUNEUSDT SANDUSDT SECZUSDT SEIUSDT SFPUSDT SHAZUSDT SHOPUSDT SKHYUSDC SKHYUSDT SMCIUSDT SMHU"
+    "SDT SMRUSDT SNDKUSDC SNDKUSDT SNOWUSDT SNPSUSDT SNXUSDT SNXXUSDT SOFIUSDT SOLUSDC SOLUSDT SONYUSDT SOXXU"
+    "SDT SPCXUSD1 SPCXUSDC SPCXUSDT SPELLUSDT SPYUSDT SQQQUSDT SSVUSDT STMUSDT STRCUSDT STXUSDT STXXUSDT SUIU"
+    "SDC SUIUSDT SUSHIUSDT TBTUSDT TEAMUSDT TEMUSDT TERUSDT THETAUSDT TMFUSDT TQQQUSDT TRXUSDC TRXUSDT TSLAUS"
+    "DT TSLLUSDT TSMCUSDT TSMUSDT TTWOUSDT TWSTUSDT TXNUSDT TZAUSDT UBERUSDT UNHUSDT UNIUSDC UNIUSDT URNMUSDT"
+    " USARUSDT USDBRLUSDT USDCUSDT USDEXUSDT USDJPYUSDC UVXYUSDT VETUSDT VKTXUSDT VRTUSDT VSTUSDT VUSDT WDCUS"
+    "DT WENUSDT WLDUSDC WLDUSDT WMTUSDT WOOUSDT XBIUSDT XLEUSDT XLMUSDT XMRUSDT XOMUSDT XRPUSDC XRPUSDT XVGUS"
+    "DT XVSUSDT YFIUSDT ZCSHUSDT ZECUSDT ZENUSDT ZMUSDT ZSUSDT"
+).split()
+BN_INTERVAL_H = {**{k: 1 for k in _BN_1H}, **{k: 4 for k in _BN_4H}, **{k: 8 for k in _BN_8H}}
+
+_NUMBER = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?")
+_Q96 = D("1e-96")                 # real post-trade /account scalars carry 43+ decimals
+_LIMIT = D(10) ** 18
+_PLAIN = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 
+# =======================================================================================
+# 1. Errors and strict input parsing (from the gated v1 core)
+# =======================================================================================
 class PaperError(ValueError):
     """Carries a static reason code. Never put snapshot content in the message."""
 
@@ -104,9 +334,6 @@ class OutputError(PaperError):
     code = "invalid_output"
 
 
-# ---------------------------------------------------------------------------------------
-# 1. Strict input parsing
-# ---------------------------------------------------------------------------------------
 def _unique_object(pairs):
     out = {}
     for key, value in pairs:
@@ -142,19 +369,14 @@ def strict_loads(text: str):
         raise InputError("malformed_json") from None
 
 
-_NUMBER = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?")
-_Q18 = D("1e-18")
-_LIMIT = D(10) ** 18
-
-
 def amount(raw) -> Decimal:
     # Decimal alone also accepts underscores, whitespace and non-ASCII numerals.
     if not isinstance(raw, str) or len(raw) > 128 or not _NUMBER.fullmatch(raw):
         raise InputError("invalid_decimal")
     value = D(raw)
     # Own context: exact under any caller precision, and no arithmetic signal can escape.
-    with localcontext(Context(prec=60)):
-        if value.copy_abs() >= _LIMIT or value != value.quantize(_Q18):
+    with localcontext(Context(prec=140)):
+        if value.copy_abs() >= _LIMIT or value != value.quantize(_Q96):
             raise InputError("decimal_out_of_range")
     return value
 
@@ -352,7 +574,7 @@ def build_quotes(raw_quotes: list, now: int) -> dict:
 class Leg:
     """One holding. ok is False when it has no fresh, verified, source-consistent quote."""
 
-    __slots__ = ("id", "qty", "quote", "ok", "why", "underlying")
+    __slots__ = ("id", "qty", "quote", "ok", "why", "underlying", "upnl")
 
 
 def _verify_leg(position: dict, qty: Decimal, quote) -> str:
@@ -379,10 +601,24 @@ def _verify_leg(position: dict, qty: Decimal, quote) -> str:
 
 
 class State:
-    __slots__ = ("now", "equity", "peak", "flagged", "quotes", "legs", "marks")
+    __slots__ = ("now", "equity", "peak", "flagged", "quotes", "legs", "marks", "signals", "model_response")
 
     def held(self) -> dict:
         return {leg.id: leg.qty for leg in self.legs}
+
+
+def _open_pnl(position: dict, qty: Decimal, quote):
+    """Open PnL of one holding when the snapshot lets us know it: unrealized_pnl if present,
+    otherwise quantity times (mark minus entry_price). None means unknown, never zero."""
+    try:
+        if "unrealized_pnl" in position:
+            return amount(position["unrealized_pnl"])
+        if "entry_price" in position:
+            entry = amount(position["entry_price"])
+            return qty * (quote.price - entry) if entry > 0 else None
+    except ValueError:
+        return None
+    return None
 
 
 def parse_snapshot(snapshot) -> State:
@@ -436,11 +672,15 @@ def parse_snapshot(snapshot) -> State:
         leg.why = _verify_leg(position, qty, leg.quote)
         leg.ok = not leg.why
         leg.underlying = leg.quote.underlying if leg.ok else None
+        leg.upnl = _open_pnl(position, qty, leg.quote) if leg.ok else None
         legs[key] = leg
     state.legs = [legs[key] for key in sorted(legs)]
 
     marks = snapshot.get("recent_marks")
     state.marks = marks if isinstance(marks, dict) else None
+    # v2: optional side channels. The hosted platform sends neither signals nor (by default) a model response.
+    state.signals = snapshot.get("signals") if isinstance(snapshot.get("signals"), dict) else None
+    state.model_response = snapshot.get("model_response") if isinstance(snapshot.get("model_response"), dict) else None
     return state
 
 
@@ -465,40 +705,10 @@ def predicted_funding(quote, now: int):
     return None
 
 
-def capabilities(state: State) -> dict:
-    """What this snapshot actually carries. Nothing is inferred from a version number."""
-    quality = {}
-    for key in sorted(state.quotes):
-        frames = state.marks.get(key) if state.marks is not None else None
-        usable = 0
-        if isinstance(frames, list):
-            for frame in frames[:25]:
-                if not isinstance(frame, dict):
-                    continue
-                seen, stamp = frame.get("observed_ms"), frame.get("as_of_ms")
-                if type(seen) is not int or type(stamp) is not int or not 0 < stamp <= seen <= state.now:
-                    continue
-                try:
-                    usable += amount(frame.get("price")) > 0
-                except ValueError:
-                    continue
-        quality[key] = "history" if usable else "current_only"
-    return {
-        "peak": state.peak is not None,
-        "reduce_only_required": state.flagged,
-        "recent_marks": state.marks is not None,
-        "per_leg_validity": {leg.id: leg.why or "ok" for leg in state.legs},
-        "mark_quality": quality,
-        "impact": {key: q.k is not None for key, q in sorted(state.quotes.items())},
-        "funding_prediction": {
-            key: predicted_funding(q, state.now) for key, q in sorted(state.quotes.items())
-        },
-    }
 
-
-# ---------------------------------------------------------------------------------------
-# 2. Exact cost model
-# ---------------------------------------------------------------------------------------
+# =======================================================================================
+# 2. Exact 0.2.8 cost model (from the gated v1 core)
+# =======================================================================================
 class Fill:
     __slots__ = ("price", "fee", "adverse_cost", "offset_bp", "impact_bp", "notional")
 
@@ -577,38 +787,22 @@ def spot_add_violations(delta: Decimal, quote, now: int) -> list:
     return out
 
 
-# ---------------------------------------------------------------------------------------
-# 3. Risk: drawdown line, caps, stress paths
-# ---------------------------------------------------------------------------------------
+
+# =======================================================================================
+# 3. Line, exposure, output modes, encoder, group reduction (from the gated v1 core)
+# =======================================================================================
+def _exact():
+    # Wide enough for any accepted scalar (below 1e18, 96 decimals) times a level: nothing is rounded.
+    return localcontext(Context(prec=140))
+
+
 def breached(equity: Decimal, peak: Decimal) -> bool:
-    return 100 * equity < 97 * peak
-
-
-def buffer(equity: Decimal, peak: Decimal) -> Decimal:
-    return equity - BUFFER_RATIO * peak
+    with _exact():
+        return 100 * equity < 97 * peak
 
 
 def high_water(peak: Decimal, equity: Decimal) -> Decimal:
     return peak if peak >= equity else equity
-
-
-def drawdown_tier(equity: Decimal, peak) -> int:
-    """0 below 0.75% drawdown, then 1 / 2 / 3 on reaching 0.75% / 1.25% / 1.75%."""
-    if peak is None:
-        return 0
-    if 10000 * equity <= 9825 * peak:
-        return 3
-    if 10000 * equity <= 9875 * peak:
-        return 2
-    if 10000 * equity <= 9925 * peak:
-        return 1
-    return 0
-
-
-def permanent_cap_ok(long_usd: Decimal, short_usd: Decimal, e_post: Decimal) -> bool:
-    """Per venue: |L - S| <= 10% E' and max(L, S) <= 10% E'. Independent of first-version caps."""
-    limit = PERMANENT_CAP * e_post
-    return abs(long_usd - short_usd) <= limit and max(long_usd, short_usd) <= limit
 
 
 class Exposure:
@@ -636,156 +830,10 @@ def exposure(book: dict, quotes: dict) -> Exposure:
     return out
 
 
-class Risk:
-    __slots__ = ("e_post", "cost", "exposure", "violations", "headroom")
-
-
 def _is_add(old: Decimal, new: Decimal) -> bool:
     return abs(new) > abs(old) or (bool(old) and bool(new) and (old > 0) != (new > 0))
 
 
-def book_risk(held: dict, proposed: dict, quotes: dict, equity: Decimal, now=None, allow_spot_adds=False) -> Risk:
-    """Post-cost equity and every cap for moving the whole book from held to proposed."""
-    out = Risk()
-    out.violations, out.cost, out.headroom, out.exposure = [], ZERO, {}, None
-    for key in sorted(set(held) | set(proposed)):
-        old, new = held.get(key, ZERO), proposed.get(key, ZERO)
-        if new == old:
-            continue
-        quote = quotes.get(key)
-        try:
-            fill = cost(new - old, quote)
-        except CostError as err:
-            out.violations.append("cost:" + err.reason)
-            continue
-        out.cost += fill.adverse_cost
-        if _is_add(old, new):
-            if fill.impact_bp > MAX_ADD_IMPACT_BP:
-                out.violations.append("impact_cap")
-            if quote.close_only:
-                out.violations.append("close_only")
-            if quote.kind == "spot":
-                if not allow_spot_adds or now is None:
-                    out.violations.append("spot_add_disabled")
-                else:
-                    out.violations.extend(spot_add_violations(new - old, quote, now))
-            elif quote.kind != "perp":
-                out.violations.append("add_not_direct_perpetual")
-    out.e_post = equity - out.cost
-    try:
-        exp = out.exposure = exposure(proposed, quotes)
-    except RiskError as err:
-        out.violations.append(err.reason)
-        return out
-    e_post = out.e_post
-    if e_post <= 0:
-        out.violations.append("non_positive_equity")
-    if exp.gross > e_post:
-        out.violations.append("platform_gross")
-    if exp.gross > GROSS_CAP * e_post:
-        out.violations.append("gross_cap")
-    if any(v > UNDERLYING_CAP * e_post for v in exp.by_underlying.values()):
-        out.violations.append("underlying_cap")
-    if any(v > VENUE_CAP * e_post for v in exp.by_venue.values()):
-        out.violations.append("venue_cap")
-    if not all(permanent_cap_ok(l, s, e_post) for l, s in exp.venue_sides.values()):
-        out.violations.append("permanent_cap")
-    out.headroom = {"gross": GROSS_CAP * e_post - exp.gross, "platform": e_post - exp.gross}
-    return out
-
-
-def default_paths() -> tuple:
-    """Every shock alone and all of them together, after a fill and after a rejected order."""
-    paths = []
-    for start in ("fill", "reject"):
-        for shock in STRESS_SHOCKS:
-            paths.append((start + "+" + shock, (start, shock)))
-        paths.append((start + "+rally+basis", (start, "rally", "basis")))
-        paths.append((start + "+joint", (start, "rally") + STRESS_SHOCKS))
-    return tuple(paths)
-
-
-def _basis_amount(exp: Exposure) -> Decimal:
-    return sum((STRESS_BASIS * max(l, s) for l, s in exp.underlying_sides.values()), ZERO)
-
-
-def _stressed_exit_cost(book: dict, quotes: dict) -> Decimal:
-    """Closing everything after liquidity fell 75% (impact x4). An impossible exit loses the notional."""
-    total = ZERO
-    for key in sorted(book):
-        qty = book[key]
-        if not qty:
-            continue
-        quote = quotes[key]
-        notional = abs(qty) * quote.price
-        k = (quote.k if quote.k is not None else K_MAX) * STRESS_LIQUIDITY_K_MULT
-        unit = quote.price * (quote.s if quote.s is not None else D(3)) / BP
-        if quote.kind == "spot" and quote.bid is not None and quote.ask is not None:
-            unit = max(unit, (quote.ask - quote.bid) / 2)
-        unit += quote.price * k * notional / D(10) ** 10
-        if unit >= quote.price:
-            total += notional
-            continue
-        fee = abs(qty) * quote.price * (quote.f if quote.f is not None else D(10)) / BP
-        total += abs(qty) * unit + fee
-    return total
-
-
-class StressResult:
-    __slots__ = ("min_buffer", "worst_event", "ok", "trace")
-
-
-def stress(held: dict, proposed: dict, quotes: dict, equity: Decimal, peak, paths=None) -> StressResult:
-    """Walk each path event by event. The high-water mark is refreshed after every event,
-    and the buffer E_path - 0.9775 * H_path is recorded at every point."""
-    if peak is None or peak <= 0 or equity <= 0:
-        raise RiskError("peak_or_equity_missing")
-    out = StressResult()
-    out.min_buffer, out.worst_event, out.trace = None, "", []
-    for name, events in (default_paths() if paths is None else paths):
-        e_path, h_path, book, exp = equity, high_water(peak, equity), dict(held), None
-        for event in events:
-            if event == "fill":
-                for key in sorted(set(held) | set(proposed)):
-                    delta = proposed.get(key, ZERO) - held.get(key, ZERO)
-                    try:
-                        e_path -= cost(delta, quotes.get(key), k_fallback=K_MAX).adverse_cost
-                    except CostError:
-                        raise RiskError("stress_fill_cost_unknown") from None
-                book, exp = dict(proposed), None
-            elif event == "reject":
-                book, exp = dict(held), None
-            else:
-                if exp is None:
-                    exp = exposure(book, quotes)
-                if event == "rally":
-                    e_path += _basis_amount(exp)
-                elif event == "basis":
-                    e_path -= _basis_amount(exp)
-                elif event == "venue":
-                    e_path -= STRESS_VENUE * max((max(l, s) for l, s in exp.venue_sides.values()), default=ZERO)
-                elif event == "opposite":
-                    e_path -= STRESS_OPPOSITE * exp.gross
-                elif event == "settle":
-                    e_path -= STRESS_FUNDING * exp.gross
-                elif event == "miss2":
-                    e_path -= STRESS_MISSED_EXITS * STRESS_FUNDING * exp.gross
-                elif event == "exit":
-                    e_path -= _stressed_exit_cost(book, quotes)
-                else:
-                    raise RiskError("unknown_stress_event")
-            h_path = high_water(h_path, e_path)
-            point = e_path - BUFFER_RATIO * h_path
-            out.trace.append((name, event, e_path, h_path, point))
-            if out.min_buffer is None or point < out.min_buffer:
-                out.min_buffer, out.worst_event = point, name + ":" + event
-    out.ok = out.min_buffer is not None and out.min_buffer >= 0
-    return out
-
-
-# ---------------------------------------------------------------------------------------
-# 4. The three output modes: validators shared by construction and the final gate
-# ---------------------------------------------------------------------------------------
 class Decision:
     __slots__ = ("targets", "reduce_only", "require_hedge", "changed")
 
@@ -889,9 +937,6 @@ def check_reduce_only(legs: list, targets: dict, quotes: dict, with_hedge=False)
         check_hedge_book({leg.id: targets.get(leg.id, leg.qty) for leg in legs}, quotes)
 
 
-_PLAIN = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
-
-
 def format_quantity(qty: Decimal) -> str:
     text = format(qty, "f")
     return "0" if not qty else text
@@ -944,201 +989,12 @@ def encode_targets(decision: Decision) -> bytes:
     return payload
 
 
-def validate_and_encode(decision: Decision, state: State, allow_adds=False) -> bytes:
-    """The last gate. Production calls it with allow_adds=False."""
-    if state.flagged and (not decision.reduce_only or decision.require_hedge):
-        raise NoSafeDecision("reduce_only_required")
-    if decision.reduce_only:
-        check_reduce_only(state.legs, decision.targets, state.quotes, with_hedge=decision.require_hedge)
-        # One whole-book check for every reduction, ordinary or forced: an account still inside
-        # the line must not be carried across it by the cost of its own exit.
-        if state.peak is not None and not breached(state.equity, state.peak):
-            spent = _reduction_cost(state, decision.targets)
-            if spent is None or breached(state.equity - spent[0], state.peak):
-                raise NoSafeDecision("reduction_cost_crosses_line")
-    elif decision.require_hedge:
-        check_require_hedge(state.legs, decision.targets, state.quotes)
-        if not allow_adds:
-            held = state.held()
-            if any(_is_add(held.get(k, ZERO), q) for k, q in decision.targets.items()):
-                raise NoSafeDecision("add_not_allowed")
-    else:
-        check_default(state.legs, decision.targets, decision.changed, allow_adds)
-    return encode_targets(decision)
-
-
-# ---------------------------------------------------------------------------------------
-# 5. Engines: testable interface only. Production has no evidence, so nothing is available.
-# ---------------------------------------------------------------------------------------
-UNAVAILABLE = "unavailable"
-PRODUCTION_EVIDENCE = None
-
-
-class EvidenceRow:
-    __slots__ = ("engine", "long_id", "short_id", "lower_bp", "stress_round_trip_bp")
-
-    def __init__(self, engine, long_id, short_id, lower_bp, stress_round_trip_bp):
-        if not isinstance(lower_bp, Decimal) or not isinstance(stress_round_trip_bp, Decimal):
-            raise TypeError("evidence values must be Decimal")
-        if not lower_bp.is_finite() or not stress_round_trip_bp.is_finite() or stress_round_trip_bp < 0:
-            raise ValueError("evidence values must be finite")
-        self.engine, self.long_id, self.short_id = engine, long_id, short_id
-        self.lower_bp, self.stress_round_trip_bp = lower_bp, stress_round_trip_bp
-
-
-class FrozenEvidence:
-    """Verified label lower bounds and stressed costs, built in-process by a caller that owns
-    the verification. No parser in this file produces one, so stdin cannot claim to be verified."""
-
-    __slots__ = ("rows",)
-
-    def __init__(self, rows):
-        rows = tuple(rows)
-        if not all(isinstance(row, EvidenceRow) for row in rows):
-            raise TypeError("rows must be EvidenceRow")
-        self.rows = rows
-
-
-class Candidate:
-    __slots__ = ("engine", "long_id", "short_id", "edge_bp", "stress_round_trip_bp")
-
-
-def engine_d_label(net_settled_bp: Decimal, mark_to_market_bp: Decimal) -> Decimal:
-    """Realised discrete net funding in bp plus min(0, same-window mark-to-market bp)."""
-    return net_settled_bp + min(ZERO, mark_to_market_bp)
-
-
-def net_edge_bp(frozen_lower_bp: Decimal, stress_round_trip_bp: Decimal) -> Decimal:
-    """Frozen lower bound minus stressed round-trip cost. Predicted funding is never added."""
-    return frozen_lower_bp - stress_round_trip_bp
-
-
-def incremental_hold_edge_bp(forward_lower_bp: Decimal, paid_entry_cost_bp: Decimal = ZERO) -> Decimal:
-    """Value of staying in from now on. The entry cost is sunk and is not charged again."""
-    return forward_lower_bp
-
-
-def entry_pair_reason(state: State, long_id: str, short_id: str) -> str:
-    """Empty when both legs are fresh direct perpetuals on the identical underlying."""
-    if long_id == short_id:
-        return "same_instrument"
-    legs = (state.quotes.get(long_id), state.quotes.get(short_id))
-    if legs[0] is None or legs[1] is None:
-        return "missing_or_stale_quote"
-    if any(q.kind != "perp" for q in legs):
-        return "not_direct_perpetual"
-    if legs[0].underlying != legs[1].underlying:
-        return "underlying_mismatch"
-    if any(q.close_only for q in legs):
-        return "close_only"
-    if any(state.now - q.as_of > ENTRY_MAX_AGE_MS for q in legs):
-        return "entry_quote_too_old"
-    if abs(legs[0].as_of - legs[1].as_of) > ENTRY_MAX_SKEW_MS:
-        return "entry_leg_skew"
-    if any(q.k is None or q.s is None or q.f is None for q in legs):
-        return "missing_cost_field"
-    return ""
-
-
-def candidate(engine: str, state: State, evidence=None):
-    """UNAVAILABLE, or the best pair for this engine whose net edge is strictly above 5 bp."""
-    if engine in DISABLED_ENGINES or engine not in ENGINE_PRIORITY:
-        return UNAVAILABLE
-    if not isinstance(evidence, FrozenEvidence):
-        return UNAVAILABLE
-    best = None
-    for row in evidence.rows:
-        if row.engine != engine or entry_pair_reason(state, row.long_id, row.short_id):
-            continue
-        if engine in PREDICTION_ENGINES and any(
-            predicted_funding(state.quotes.get(key), state.now) is None for key in (row.long_id, row.short_id)
-        ):
-            continue
-        edge = net_edge_bp(row.lower_bp, row.stress_round_trip_bp)
-        if not edge > MIN_EDGE_BP:
-            continue
-        rank = (-edge, row.long_id, row.short_id)
-        if best is None or rank < best[0]:
-            best = (rank, row, edge)
-    if best is None:
-        return UNAVAILABLE
-    out = Candidate()
-    out.engine, out.long_id, out.short_id = engine, best[1].long_id, best[1].short_id
-    out.edge_bp, out.stress_round_trip_bp = best[2], best[1].stress_round_trip_bp
-    return out
-
-
-def round_trip_cost(qty: Decimal, long_quote, short_quote) -> Decimal:
-    """Open and later close an equal-quantity pair at unchanged prices."""
-    return sum(
-        (cost(d, q).adverse_cost for q in (long_quote, short_quote) for d in (qty, -qty)), ZERO
-    )
-
-
 def _truncate(qty: Decimal) -> Decimal:
     """Toward zero at six decimals, without padding zeros in the emitted string."""
     value = qty.quantize(QTY_STEP, rounding=ROUND_DOWN)
     return value.normalize() if value else ZERO
 
 
-def plan_entry(state: State, evidence):
-    """A default-mode decision that adds one pair, or None. Reached only with evidence."""
-    if not isinstance(evidence, FrozenEvidence) or state.flagged:
-        return None
-    equity, peak = state.equity, state.peak
-    if peak is None or not peak >= equity > 0 or drawdown_tier(equity, peak) != 0:
-        return None
-    if any(not leg.ok for leg in state.legs):
-        return None
-    held = state.held()
-    try:
-        now_exp = exposure(held, state.quotes)
-    except RiskError:
-        return None
-    for engine in ENGINE_PRIORITY:
-        pick = candidate(engine, state, evidence)
-        if pick is UNAVAILABLE:
-            continue
-        long_q, short_q = state.quotes[pick.long_id], state.quotes[pick.short_id]
-        if pick.long_id in held or pick.short_id in held or long_q.underlying in now_exp.by_underlying:
-            continue
-        limits = [
-            UNDERLYING_CAP * equity / 2,
-            (GROSS_CAP * equity - now_exp.gross) / 2,
-            VENUE_CAP * equity - now_exp.by_venue.get(long_q.venue, ZERO),
-            VENUE_CAP * equity - now_exp.by_venue.get(short_q.venue, ZERO),
-        ]
-        if long_q.venue == short_q.venue:
-            limits.append((VENUE_CAP * equity - now_exp.by_venue.get(long_q.venue, ZERO)) / 2)
-        for quote in (long_q, short_q):
-            if quote.k > 0:
-                limits.append(MAX_ADD_IMPACT_BP * D(10) ** 6 / quote.k)
-        notional = min(limits) * SIZING_MARGIN
-        if notional <= 0:
-            continue
-        qty = _truncate(notional / max(long_q.price, short_q.price))
-        if qty <= 0:
-            continue
-        proposed = dict(held)
-        proposed[pick.long_id], proposed[pick.short_id] = qty, -qty
-        risk = book_risk(held, proposed, state.quotes, equity, state.now)
-        if risk.violations:
-            continue
-        try:
-            if not stress(held, proposed, state.quotes, equity, peak).ok:
-                continue
-            live_bp = round_trip_cost(qty, long_q, short_q) / (qty * long_q.price) * BP
-        except PaperError:
-            continue
-        if live_bp > pick.stress_round_trip_bp:
-            continue
-        return Decision(proposed, changed=(pick.long_id, pick.short_id))
-    return None
-
-
-# ---------------------------------------------------------------------------------------
-# 6. Decision: existing risk first, candidates last
-# ---------------------------------------------------------------------------------------
 def _groups(state: State) -> dict:
     groups = {}
     for leg in state.legs:
@@ -1150,40 +1006,6 @@ def _groups(state: State) -> dict:
 def _is_lone(legs: list) -> bool:
     """Every leg on one side: a directional holding with no counterpart on its underlying."""
     return all(leg.qty > 0 for leg in legs) or all(leg.qty < 0 for leg in legs)
-
-
-def requested_cuts(state: State, tier: int, degraded: bool, equity=None) -> dict:
-    """Share of each underlying group that policy wants cut on this call, before the fee check.
-
-    Rebuilt from the real holdings every time: identified lone legs go to zero, drawdown tiers
-    and missing prices cut every group, and a fully priced book is brought inside the hard caps
-    (10% gross, 5% per venue, 2% per underlying, 10% per venue side) with no tolerance.
-    """
-    groups = _groups(state)
-    equity = state.equity if equity is None else equity
-    unknown = any(not leg.ok for leg in state.legs)
-    base = max(TIER_CUT[tier], DEGRADED_CUT) if degraded else TIER_CUT[tier]
-    keep = {name: ZERO if not unknown and _is_lone(legs) else ONE - base for name, legs in groups.items()}
-    if not unknown and tier < 3:
-        quotes = state.quotes
-        exp = exposure(state.held(), quotes)
-        for name, value in exp.by_underlying.items():
-            if value * keep[name] > UNDERLYING_CAP * equity:
-                keep[name] = UNDERLYING_CAP * equity / value * SCALE_MARGIN
-        exp = exposure({leg.id: leg.qty * keep[leg.underlying] for leg in state.legs}, quotes)
-        overall = ONE
-        cap = TIER_GROSS_CAP[tier] * equity
-        if exp.gross > cap:
-            overall = min(overall, cap / exp.gross)
-        for value in exp.by_venue.values():
-            if value > VENUE_CAP * equity:
-                overall = min(overall, VENUE_CAP * equity / value)
-        for longs, shorts in exp.venue_sides.values():
-            if not permanent_cap_ok(longs, shorts, equity):
-                overall = min(overall, PERMANENT_CAP * equity / max(longs, shorts))
-        if overall < 1:
-            keep = {name: share * overall * SCALE_MARGIN for name, share in keep.items()}
-    return {name: ONE - max(share, ZERO) for name, share in keep.items()}
 
 
 def _reduce_group(legs: list, cut: Decimal, unknown: bool):
@@ -1211,213 +1033,1788 @@ def _reduce_group(legs: list, cut: Decimal, unknown: bool):
     return None
 
 
-def reduction_targets(state: State, cuts: dict, scale=ONE, lone_scale=None) -> tuple:
-    """(reduce_only targets, equity lost, notional traded) for the requested cuts.
-
-    scale slices every paired group by the same factor while lone legs still close in full.
-    lone_scale (used only when nothing else survives) slices the lone legs and leaves pairs alone.
-    """
-    groups = _groups(state)
-    unknown = any(not leg.ok for leg in state.legs)
-    targets, spent, traded = {}, ZERO, ZERO
-    for name in sorted(groups):
-        legs = groups[name]
-        lone = not unknown and _is_lone(legs)
-        if lone_scale is None:
-            share = cuts.get(name, ZERO) * (ONE if lone else scale)
-        else:
-            share = cuts.get(name, ZERO) * lone_scale if lone else ZERO
-        if share <= 0:
-            continue
-        made = _reduce_group(legs, share, unknown)
-        if made is not None:
-            targets.update(made[0])
-            spent += made[1]
-            traded += made[2]
-    return targets, spent, traded
-
-
-def _priced(state: State) -> dict:
-    return {leg.id: leg.qty for leg in state.legs
-            if state.quotes.get(leg.id) is not None and state.quotes[leg.id].kind != "invalid"}
-
-
-def _reduction_cost(state: State, targets: dict):
-    """(equity lost, notional traded) for these reduce_only targets, or None if not computable."""
-    held = state.held()
-    spent = traded = ZERO
-    try:
-        for key in sorted(targets):
-            fill = cost(targets[key] - held[key], state.quotes.get(key), k_fallback=K_MAX)
-            spent += fill.adverse_cost
-            traded += fill.notional
-    except (CostError, KeyError):
-        return None
-    return spent, traded
-
-
-def _worsens_permanent_cap(state: State, targets: dict, spent: Decimal, base=None) -> bool:
-    """True when a venue's net side excess over 10% E' would grow. base caches (priced book, its exposure)."""
-    priced, old = base if base is not None else (_priced(state), None)
-    if old is None:
-        old = exposure(priced, state.quotes)
-    after = dict(priced)
-    after.update(targets)
-    new = exposure(after, state.quotes)
-    e_post = state.equity - spent
-    for venue, (longs, shorts) in new.venue_sides.items():
-        was_l, was_s = old.venue_sides.get(venue, (ZERO, ZERO))
-        if abs(longs - shorts) > PERMANENT_CAP * e_post and abs(longs - shorts) > abs(was_l - was_s):
-            return True
-    return False
-
-
-def _worst_path(state: State, targets=None, spent=ZERO, priced=None):
-    """Lowest buffer on the joint stress path once these targets have filled at this cost
-    (targets=None: the book is kept as it is). None when there is no peak to measure against."""
-    if state.peak is None:
-        return None
-    after = dict(_priced(state) if priced is None else priced)
-    if targets:
-        after.update(targets)
-    try:
-        # Starting from post-cost equity on the remaining book is the fill point of the path.
-        path = (("joint", ("reject", "rally") + STRESS_SHOCKS),)
-        return stress(after, after, state.quotes, state.equity - spent, state.peak, paths=path).min_buffer
-    except PaperError:
-        return None
-
-
-class Reduction:
-    __slots__ = ("targets", "legal", "cost", "traded", "e_post", "survives", "worst")
-
-
-def evaluate_reduction(state: State, targets: dict, spent=None, base=None) -> Reduction:
-    """Whole-book accounting for one reduce_only candidate: legality, total cost over every
-    changed leg, post-cost equity against the 97% line, per-venue side excess, and the worst
-    point of the joint stress path on what would remain. spent and base are optional caches."""
-    out = Reduction()
-    out.targets, out.legal, out.survives = targets, False, False
-    out.cost = out.traded = out.e_post = out.worst = None
-    try:
-        check_reduce_only(state.legs, targets, state.quotes)
-    except NoSafeDecision:
-        return out
-    if spent is None:
-        spent = _reduction_cost(state, targets)
-        if spent is None:
-            return out
-    out.cost, out.traded = spent
-    out.e_post = state.equity - out.cost
-    out.survives = out.e_post > 0 and (state.peak is None or not breached(out.e_post, state.peak))
-    out.legal = not _worsens_permanent_cap(state, targets, out.cost, base)
-    doomed = state.peak is not None and breached(state.equity, state.peak)
-    if out.legal and (out.survives or doomed):
-        out.worst = _worst_path(state, targets, out.cost, base[0] if base is not None else None)
-    return out
-
-
-def build_reduction(state: State, cuts: dict, forced: bool):
-    """The reduce_only decision for these cuts, or None when no candidate is acceptable.
-
-    Candidates are synchronous slices of the requested cut. While the account is still inside
-    the elimination line, a candidate whose own cost would cross it is never chosen; among the
-    rest the one with the best worst stress point wins, the larger cut on a tie. The 97.75%
-    entry buffer is deliberately not applied here: being inside it must not block de-risking.
-    """
-    doomed = state.peak is not None and breached(state.equity, state.peak)
-    seen, pool = set(), []
-    priced = _priced(state)
-    base = (priced, exposure(priced, state.quotes))
-    groups = _groups(state)
-    unknown = any(not leg.ok for leg in state.legs)
-    # With no paired group to slice, every scale gives the same targets: build them once.
-    sliceable = any(cuts.get(name, ZERO) > 0 and (unknown or not _is_lone(legs)) for name, legs in groups.items())
-
-    def consider(made: tuple) -> None:
-        targets, spent, traded = made
-        if not targets:
-            return
-        mark = tuple(sorted(targets.items()))
-        if mark in seen:
-            return
-        seen.add(mark)
-        found = evaluate_reduction(state, targets, (spent, traded), base)
-        if found.legal and (doomed or found.survives):
-            pool.append(found)
-
-    for scale in (SLICE_GRID if sliceable else SLICE_GRID[:1]):
-        consider(reduction_targets(state, cuts, scale))
-    if not pool and sliceable:
-        for scale in SLICE_GRID_FINE:
-            consider(reduction_targets(state, cuts, scale))
-    if not pool:
-        # Even closing the lone legs in full is too expensive: slice them, leave pairs alone.
-        for scale in SLICE_GRID + SLICE_GRID_FINE:
-            consider(reduction_targets(state, cuts, lone_scale=scale))
-    if not pool:
-        return None
-
-    def rank(made: Reduction):
-        return (made.worst if made.worst is not None else ZERO, made.traded)
-
-    best = pool[0]
-    for made in pool[1:]:
-        if rank(made) > rank(best):
-            best = made
-    if not forced:
-        kept = _worst_path(state, priced=priced)
-        if kept is not None and best.worst is not None and best.worst < kept:
-            return None  # trading would leave the worst case worse than not trading
-    return Decision(best.targets, reduce_only=True)
-
-
-def plan(state: State, evidence=None) -> Decision:
-    """Pure and deterministic. Handles existing risk before it looks at any candidate."""
-    if not state.legs:
-        if state.flagged:
-            raise NoSafeDecision("reduce_only_required_with_empty_book")
-        return plan_entry(state, evidence) or Decision({})
-    tier = drawdown_tier(state.equity, state.peak)
-    if state.peak is not None and breached(state.equity, state.peak):
-        tier = 3
-    degraded = state.flagged or any(not leg.ok for leg in state.legs)
-    cuts = requested_cuts(state, tier, degraded)
-    if any(cut > 0 for cut in cuts.values()):
-        # The caps bind on post-cost equity: size the trim once more against E minus its cost.
-        spent = reduction_targets(state, cuts)[1]
-        if spent > 0:
-            cuts = requested_cuts(state, tier, degraded, state.equity - spent)
-    if degraded:
-        # A plain copy is not a legal hold here. Only an explicit reduction can go out.
-        decision = build_reduction(state, cuts, forced=True)
-        if decision is None:
-            raise NoSafeDecision("no_legal_reduction")
-        return decision
-    if any(cut > 0 for cut in cuts.values()):
-        decision = build_reduction(state, cuts, forced=False)
-        # When no exit is affordable this hour, keeping the exact book is the safe decision.
-        return decision if decision is not None else Decision(state.held())
-    return plan_entry(state, evidence) or Decision(state.held())
-
-
 def _context():
     # Fresh context per call: 80 digits, default traps, nothing inherited from the caller.
     return localcontext(Context(prec=80))
 
 
-def run(text: str) -> bytes:
-    """Snapshot text to response bytes, through the production path (no evidence, no adds)."""
+
+# =======================================================================================
+# V2-A. Ladder, survival line, recent_marks tools, hysteresis
+# =======================================================================================
+def drawdown_reached(equity: Decimal, peak, level_bp: int) -> bool:
+    """True once drawdown is at or past level_bp. Unknown peak counts as not reached."""
+    if peak is None:
+        return False
+    with _exact():
+        return 10000 * equity <= (10000 - level_bp) * peak
+
+
+def ladder_tier(equity: Decimal, peak) -> int:
+    """0 green, 1 yellow (1.00%), 2 orange (1.60%), 3 red (2.15%), 4 lock (2.45%)."""
+    return sum(drawdown_reached(equity, peak, level) for level in (YELLOW_BP, ORANGE_BP, RED_BP, LOCK_BP))
+
+
+def keeps_margin(e_post: Decimal, peak) -> bool:
+    if peak is None:
+        return True
+    with _exact():
+        return e_post > 0 and e_post >= (LINE + LINE_MARGIN) * peak
+
+
+def mark_series(state, key: str):
+    """Usable recent_marks frames for one instrument, oldest first, ending with the live quote.
+    None when the server sent no recent_marks or nothing usable for this instrument."""
+    if state.marks is None:
+        return None
+    frames = state.marks.get(key)
+    if not isinstance(frames, list):
+        return None
+    seen = {}
+    for frame in frames[:25]:
+        if not isinstance(frame, dict):
+            continue
+        stamp, observed = frame.get("as_of_ms"), frame.get("observed_ms")
+        if type(stamp) is not int or type(observed) is not int or not 0 < stamp <= observed <= state.now:
+            continue
+        try:
+            price = amount(frame.get("price"))
+        except ValueError:
+            continue
+        if price > 0:
+            seen[stamp] = float(price)
+    quote = state.quotes.get(key)
+    if quote is not None:
+        seen[quote.as_of] = float(quote.price)
+    series = sorted(seen.items())
+    return series if len(series) >= 2 else None
+
+
+def hourly_vol(series):
+    """Realised volatility per hour from irregular frames (each return scaled by its own gap)."""
+    scaled = []
+    for (t0, p0), (t1, p1) in zip(series, series[1:]):
+        hours = (t1 - t0) / HOUR_MS
+        if hours <= 0:
+            continue
+        scaled.append(math.log(p1 / p0) / math.sqrt(hours))
+    if len(scaled) < 2:
+        return None
+    mean = sum(scaled) / len(scaled)
+    var = sum((x - mean) ** 2 for x in scaled) / (len(scaled) - 1)
+    return math.sqrt(var) if var > 0 else None
+
+
+def momentum_z(series, min_frames=16, min_span_h=20.0):
+    """(z, hourly vol, span in hours): the log return over the window in units of its own
+    volatility. None when frames are missing, too few, or span too short."""
+    if series is None or len(series) < min_frames:
+        return None
+    span = (series[-1][0] - series[0][0]) / HOUR_MS
+    vol = hourly_vol(series)
+    if span < min_span_h or vol is None:
+        return None
+    return math.log(series[-1][1] / series[0][1]) / (vol * math.sqrt(span)), vol, span
+
+
+def hysteresis(held: bool, value, open_at: float, hold_at: float) -> str:
+    """Stateless two-threshold band. 'open' needs value >= open_at; a holding is kept while
+    value >= hold_at and also while the value is unknown; below hold_at it is an 'exit'."""
+    if value is None:
+        return "hold" if held else "idle"
+    if held:
+        return "hold" if value >= hold_at else "exit"
+    return "open" if value >= open_at else "idle"
+
+
+def blocked(state, underlying: str) -> bool:
+    """Optional cooldown supplied by an external runner: signals.blocked_until_ms[underlying].
+    The hosted platform sends nothing of the kind, so there this is always False."""
+    table = state.signals.get("blocked_until_ms") if isinstance(state.signals, dict) else None
+    until = table.get(underlying) if isinstance(table, dict) else None
+    return type(until) is int and until > state.now
+
+
+def nstar_usd(edge_bp: float, quotes) -> Decimal:
+    """Leg notional maximising N * (e - K * N): N* = e / (2K). e is the expected edge in bp of a
+    leg after fees and base slippage on entry and exit; K is the impact slope in bp per USD,
+    entry once and exit at twice today's coefficient."""
+    linear, slope = ZERO, ZERO
+    for quote in quotes:
+        if quote.k is None or quote.s is None or quote.f is None:
+            return ZERO
+        linear += 2 * (quote.f + quote.s)
+        slope += 3 * quote.k / D(10) ** 6
+    edge = D(str(edge_bp)) - linear
+    if edge <= 0:
+        return ZERO
+    return edge / (2 * slope) if slope > 0 else D(10) ** 12
+
+
+def _bn_symbol(key: str):
+    """Exact Binance contract symbol behind a binance:* ID, for table lookup only. ~HH escapes
+    are decoded here and nowhere else; the ID itself is never rewritten."""
+    if not key.startswith("binance:"):
+        return None
+    native = key[len("binance:"):]
+    if "~" not in native:
+        return native
+    raw = bytearray()
+    for part in re.findall(r"~[0-9A-F]{2}|.", native):
+        raw.extend(bytes([int(part[1:], 16)]) if len(part) == 3 else part.encode("ascii", "ignore"))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def bn_interval(quote, state, strict=False):
+    """(hours, source) of a Binance perpetual's funding interval, or (None, reason).
+
+    1. signals.bn_interval_h, keyed by instrument ID, exact symbol or underlying (external runner);
+    2. the verified table above, by full contract name;
+    3. only with INTERVAL_MODULO_FALLBACK (off by default): the next settlement hour itself, not a
+       multiple of 4 -> 1h, a multiple of 4 but not of 8 -> 4h.
+    Whatever the layer, an interval that disagrees with the quote's own next settlement (off the
+    interval's clock, or more than one interval away) is refused. Anything else is unknown.
+    Unknown is never read as 8h, and 8h only ever comes from 1 or 2.
+    strict (or STRICT_INTERVAL_CLOCK): layer 2 also needs the next settlement to be given and to
+    exclude every longer interval the venue uses.
+    """
+    symbol = _bn_symbol(quote.id)
+    nxt = quote.raw.get("next_funding_ms")
+    index = nxt // HOUR_MS if type(nxt) is int and nxt > state.now and nxt % HOUR_MS == 0 else None
+    table = state.signals.get("bn_interval_h") if isinstance(state.signals, dict) else None
+    if isinstance(table, dict):
+        for key in (quote.id, symbol, quote.underlying):
+            value = table.get(key)
+            if isinstance(value, (int, Decimal)) and not isinstance(value, bool) and value in (1, 2, 4, 8):
+                if index is not None and (index % int(value) or nxt - state.now > int(value) * HOUR_MS):
+                    return None, "signal_conflicts_with_next_funding"
+                return int(value), "signal"
+    known = BN_INTERVAL_H.get(symbol)
+    if known is not None:
+        if index is not None and (index % known or nxt - state.now > known * HOUR_MS):
+            return None, "table_conflicts_with_next_funding"
+        if strict or STRICT_INTERVAL_CLOCK:
+            if index is None:
+                return None, "table_not_confirmed_by_next_funding"
+            if any(c > known and index % c == 0 for c in INTERVAL_CANDIDATES):
+                return None, "interval_ambiguous"       # the same settlement time is also on a longer interval's clock
+        return known, "table"
+    if INTERVAL_MODULO_FALLBACK and index is not None:
+        guess = 1 if index % 4 else (4 if index % 8 else None)
+        if guess is not None and nxt - state.now <= guess * HOUR_MS:
+            return guess, "next_funding_modulo"
+    return None, "unknown"
+
+
+def funding_diff_bp_h(underlying: str, bn, hl, state):
+    """Binance minus Hyperliquid funding in bp an hour, or None when it cannot be known exactly:
+    signals.x1a[underlying].diff_bp_h if supplied, else both live predictions and a known interval."""
+    table = state.signals.get("x1a") if isinstance(state.signals, dict) else None
+    row = table.get(underlying) if isinstance(table, dict) else None
+    value = row.get("diff_bp_h") if isinstance(row, dict) else None
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return float(value)
+    if bn is None or hl is None:
+        return None
+    bn_rate, hl_rate = predicted_funding(bn, state.now), predicted_funding(hl, state.now)
+    hours = bn_interval(bn, state)[0]
+    if bn_rate is None or hl_rate is None or hours is None:
+        return None
+    return float(bn_rate * BP) / hours - float(hl_rate * BP)
+
+
+def dd_budget_share(state):
+    """Total gross allowed as a share of equity under DD_BUDGET, or None when it is off or the
+    peak is unknown."""
+    cfg = DD_BUDGET
+    if not cfg["enabled"] or state.peak is None or state.equity <= 0:
+        return None
+    peak = max(state.peak, state.equity)
+    room = ONE - D(str(cfg["line"])) * peak / state.equity - D(str(cfg["reserve"]))
+    return max(ZERO, room / D(str(cfg["stress"])))
+
+
+def dd_limit_usd(e_post: Decimal, state, total_share: Decimal) -> Decimal:
+    """Gross the counted book may carry once the account stands at e_post, in USD."""
+    cfg = DD_BUDGET
+    peak = max(state.peak, state.equity)
+    room = ((ONE - D(str(cfg["reserve"]))) * e_post - D(str(cfg["line"])) * peak) / D(str(cfg["stress"]))
+    return max(ZERO, min(total_share * e_post, room))
+
+
+def capped_step_share(legs, step_imp_bp) -> Decimal:
+    """Largest share of a holding that may be cut in one step without moving any leg more than
+    step_imp_bp: each leg by its own k and price, one quantity step kept back for the rounding
+    of the cut. ONE when the whole holding fits."""
+    cap = D(str(step_imp_bp)) * D(10) ** 6              # k (bp per $M) x USD traded, at the cap
+    share = ONE
+    for leg in legs:
+        k = leg.quote.k if leg.quote.k is not None else K_MAX
+        if k > 0 and k * abs(leg.qty) * leg.quote.price > cap:
+            room = cap / (k * leg.quote.price) - QTY_STEP
+            share = min(share, max(room, ZERO) / abs(leg.qty))
+    return share
+
+
+NON_CRYPTO_UNDERLYING = re.compile(r"-[a-z]{2}$", re.IGNORECASE)   # u:nvda-us, u:005930-kr: listed shares, not 24/7
+
+
+def is_thin(quote) -> bool:
+    """The platform's own "thin" flag (on the live feed: under $50M of 24h volume, 3 bp of base
+    slippage). Absent means not flagged; anything but an explicit false counts as thin."""
+    return quote.raw.get("thin", False) is not False
+
+
+def native_hl(underlying: str, state):
+    """The native Hyperliquid perpetual on this underlying (no dex prefix), lowest ID, or None."""
+    ids = sorted(k for k, q in state.quotes.items()
+                 if q.kind == "perp" and q.venue == "hyperliquid" and q.underlying == underlying and k.count(":") == 1)
+    return state.quotes[ids[0]] if ids else None
+
+
+def bn_contracts(underlying: str, state) -> list:
+    """Binance perpetuals on this underlying, best first: USDT-quoted, then the larger 24h volume,
+    then the ID. KORUUSDT ($67M) must come before KORUUSDC ($0.1M), whatever the alphabet says."""
+    found = [q for q in state.quotes.values() if q.kind == "perp" and q.venue == "binance" and q.underlying == underlying]
+    return sorted(found, key=lambda q: (0 if (_bn_symbol(q.id) or "").endswith("USDT") else 1,
+                                        -(q.volume if q.volume is not None else ZERO), q.id))
+
+
+# ---------------------------------------------------------------------------------------
+# X2 basket: the stateless candidate from codex2_x2_x3/candidate.py, x2(), logic unchanged.
+# rows[key] = (price, volume24, k, daily_bp, basis_bp); q = this engine's current holdings.
+# ---------------------------------------------------------------------------------------
+def _x2_qty(n, p):
+    return (n / p).quantize(QTY_STEP, rounding=ROUND_DOWN)
+
+
+def _x2_rank(data, idx):
+    ordered = sorted(data, key=lambda s: data[s][idx])
+    out = {}
+    i = 0
+    while i < len(ordered):
+        j = i + 1
+        while j < len(ordered) and data[ordered[j]][idx] == data[ordered[i]][idx]:
+            j += 1
+        for key in ordered[i:j]:
+            out[key] = j + i - 1
+        i = j
+    return out
+
+
+def x2_basket(rows, q, equity, hour, gross=D("0.40"), phase=0, tails=False):
+    """Target basket, q unchanged off the six-hour grid, or None when it must not be judged
+    (a holding without a row, or fewer than 40 rows). None never means "close"."""
+    if hour % 6 != phase:
+        return q.copy()
+    if not set(q) <= rows.keys() or len(rows) < 40:
+        return None
+    data = {s: rows[s] for s in sorted(rows, key=lambda s: (-rows[s][1], s))[:40]}
+    a, b = _x2_rank(data, 3), _x2_rank(data, 4)
+    keys = sorted(data, key=lambda s: (a[s] + b[s], s))
+    ans = {}
+
+    def limit(s):
+        f, u = data[s][3:5]
+        return equity * D(".001") / max(D(".05"), abs(f) / 200, abs(u) / 200 if tails else ZERO)
+
+    for sg, order in ((1, keys), (-1, keys[::-1])):
+        budget = equity * gross / 2
+        kept = 0
+        for s in order[:20]:
+            if q.get(s, ZERO) * sg <= 0:
+                continue
+            p = data[s][0]
+            ans[s] = sg * _x2_qty(limit(s), p) if abs(q[s]) * p > D("1.5") * limit(s) else q[s]
+            budget -= abs(ans[s]) * p
+            kept += 1
+        if kept >= 10 or budget <= 0:
+            continue
+        for s in [s for s in order[:10] if s not in ans][:10 - kept]:
+            p, v, k, f, u = data[s]
+            ans[s] = sg * _x2_qty(min(budget / (10 - kept), limit(s), D(2000000) / k), p)
+    return {s: x for s, x in ans.items() if x}
+
+
+def x5_basket(rows, q, equity, hour, gross=D("0.35"), phase=0, shrink=True, min_usd=D(10000)):
+    """VolRatio basket. rows[key] = (price, volume24, k, ratio, daily_bp or None, basis_bp) with
+    ratio = Hyperliquid 24h volume / Binance 24h volume, an exact Decimal.
+
+    The frame is x2_basket's: the 40 most liquid names, open 10 a side, keep a name while it is
+    in the top 20 of its side, exact hold, 2 bp of impact on a new leg, judged on the six-hour
+    grid. Only the order differs: the ratio alone, highest first. Long the highest, short the
+    lowest. None means "do not judge"; it never means "close"."""
+    if hour % 6 != phase:
+        return q.copy()
+    if not set(q) <= rows.keys() or len(rows) < 40:
+        return None
+    data = {s: rows[s] for s in sorted(rows, key=lambda s: (-rows[s][1], s))[:40]}
+    keys = sorted(data, key=lambda s: (-data[s][3], s))
+    ans = {}
+
+    def limit(s):
+        f, u = data[s][4], data[s][5]
+        if not shrink:
+            return equity * gross / 20
+        return equity * D(".001") / max(D(".05"), abs(f) / 200 if f is not None else ZERO, abs(u) / 200)
+
+    for sg, order in ((1, keys), (-1, keys[::-1])):
+        budget = equity * gross / 2
+        kept = 0
+        for s in order[:20]:
+            if q.get(s, ZERO) * sg <= 0:
+                continue
+            p = data[s][0]
+            ans[s] = sg * _x2_qty(limit(s), p) if abs(q[s]) * p > D("1.5") * limit(s) else q[s]
+            budget -= abs(ans[s]) * p
+            kept += 1
+        if kept >= 10 or budget <= 0:
+            continue
+        for s in [s for s in order[:10] if s not in ans][:10 - kept]:
+            p, k = data[s][0], data[s][2]
+            usd = min(budget / (10 - kept), limit(s), D(2000000) / k)
+            if usd >= min_usd:
+                ans[s] = sg * _x2_qty(usd, p)
+    return {s: x for s, x in ans.items() if x}
+
+
+def roof_basket(rows, q, equity, hour, gross=D("0.15"), phase=2, period=24, min_usd=D(10000)):
+    """ROOF basket. rows[key] = (price, perpetual volume24, k, score). The x2 / x5 frame at equal
+    weight, judged once every `period` hours: the 40 most liquid names, long the 10 highest
+    scores, short the 10 lowest, a name kept while in the top 20 of its side, exact hold, 2 bp of
+    impact on a new leg. None means "do not judge"; it never means "close"."""
+    if hour % period != phase:
+        return q.copy()
+    if not set(q) <= rows.keys() or len(rows) < 40:
+        return None
+    data = {s: rows[s] for s in sorted(rows, key=lambda s: (-rows[s][1], s))[:40]}
+    keys = sorted(data, key=lambda s: (-data[s][3], s))
+    limit = equity * gross / 20
+    ans = {}
+    for sg, order in ((1, keys), (-1, keys[::-1])):
+        budget = equity * gross / 2
+        kept = 0
+        for s in order[:20]:
+            if q.get(s, ZERO) * sg <= 0:
+                continue
+            p = data[s][0]
+            ans[s] = sg * _x2_qty(limit, p) if abs(q[s]) * p > D("1.5") * limit else q[s]
+            budget -= abs(ans[s]) * p
+            kept += 1
+        if kept >= 10 or budget <= 0:
+            continue
+        for s in [s for s in order[:10] if s not in ans][:10 - kept]:
+            p, k = data[s][0], data[s][2]
+            usd = min(budget / (10 - kept), limit, D(2000000) / k)
+            if usd >= min_usd:
+                ans[s] = sg * _x2_qty(usd, p)
+    return {s: x for s, x in ans.items() if x}
+
+
+# =======================================================================================
+# V2-B. Holdings as groups, engines as adapters
+# =======================================================================================
+class Group:
+    """Every verified holding on one underlying. owner is the engine that claims it, or None."""
+
+    __slots__ = ("underlying", "legs", "gross", "upnl", "lone", "owner", "sleeve")
+
+
+class Proposal:
+    """One new position an engine wants: legs maps instrument -> +1 / -1, best score first."""
+
+    __slots__ = ("underlying", "legs", "score", "max_leg_usd", "edge_bp", "fixed_qty", "base", "min_usd")
+
+    def __init__(self, underlying, legs, score, max_leg_usd=None, edge_bp=None, fixed_qty=None, base=None, min_usd=None):
+        self.underlying, self.legs, self.score = underlying, dict(legs), float(score)
+        self.max_leg_usd, self.edge_bp, self.fixed_qty = max_leg_usd, edge_bp, fixed_qty
+        self.base = base      # a top-up: instrument -> signed quantity already held; the proposal adds to it
+        self.min_usd = min_usd                    # smallest leg worth sending; None: the shell's MIN_LEG_USD
+
+
+class Ctx:
+    __slots__ = ("state", "config", "tier", "budget", "groups", "skips", "dd_cap", "dd_state", "_z", "_x2")
+
+    def __init__(self, state, config, tier, budget=None):
+        self.state, self.config, self.tier, self._z = state, config, tier, {}
+        self.budget = BUDGET if budget is None else budget
+        self.groups, self._x2 = [], {}            # _x2: per-engine cache of the cross-section plans
+        self.skips = {}       # engine -> [(underlying, why)]: positions an engine wanted and refused itself
+        self.dd_cap = dd_budget_share(state)      # share of equity, or None when DD_BUDGET is off
+        self.dd_state = "off" if self.dd_cap is None else "within"    # "cut": brought under; "over": could not be
+
+    def enabled(self, name: str) -> bool:
+        return bool(self.config.get(name, {}).get("enabled"))
+
+    def z(self, key: str, cfg: dict):
+        if key not in self._z:
+            self._z[key] = momentum_z(mark_series(self.state, key), cfg["min_frames"], cfg["min_span_h"])
+        return self._z[key]
+
+    def entry_ready(self, quotes) -> bool:
+        """Fresh enough to open on: every leg within 15 s, legs within 3 s of each other, none close-only."""
+        if any(q is None or q.close_only or self.state.now - q.as_of > ENTRY_MAX_AGE_MS for q in quotes):
+            return False
+        stamps = [q.as_of for q in quotes]
+        return max(stamps) - min(stamps) <= ENTRY_MAX_SKEW_MS
+
+    def perp_of(self, underlying: str, venues):
+        """One direct perpetual per underlying for the directional engines: first venue in order, lowest ID."""
+        for venue in venues:
+            ids = sorted(k for k, q in self.state.quotes.items() if q.kind == "perp" and q.venue == venue and q.underlying == underlying)
+            if ids:
+                return self.state.quotes[ids[0]]
+        return None
+
+
+def held_groups(state) -> list:
+    table = {}
+    for leg in state.legs:
+        if leg.ok:
+            table.setdefault(leg.underlying, []).append(leg)
+    out = []
+    for name in sorted(table):
+        group = Group()
+        group.underlying, group.legs = name, table[name]
+        group.gross = sum((abs(leg.qty) * leg.quote.price for leg in group.legs), ZERO)
+        group.upnl = None if any(leg.upnl is None for leg in group.legs) else sum((leg.upnl for leg in group.legs), ZERO)
+        group.lone = _is_lone(group.legs)
+        group.owner = group.sleeve = None
+        out.append(group)
+    return out
+
+
+class EngineAdapter:
+    """What the shell asks of an engine. Engines only say WHAT they want; the shell sizes it,
+    charges it, fits it into the sleeves and the ladder, and may refuse it."""
+
+    name = ""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.sleeve = cfg["sleeve"]
+
+    def claims(self, group: Group, ctx: Ctx) -> bool:      # is this holding mine?
+        return False
+
+    def manage(self, group: Group, ctx: Ctx) -> str:       # "hold" or "exit"
+        return "hold"
+
+    def cut_share(self, group: Group, ctx: Ctx):           # (share of the holding to cut now, why)
+        return (ONE, "engine_exit") if self.manage(group, ctx) == "exit" else (ZERO, "")
+
+    def proposals(self, ctx: Ctx) -> list:                 # new positions wanted, any order
+        return []
+
+    def leg_cap_usd(self, proposal: Proposal, ctx: Ctx):   # engine-specific size limit per leg, or None
+        return proposal.max_leg_usd
+
+
+class X3Anchor(EngineAdapter):
+    """Zero-basis ballast: long the IBKR proxy, short the perpetual it is mapped to, while the
+    perpetual's predicted funding pays the short. The two legs share one price by construction.
+
+    Carry is read in bp an HOUR (a Binance rate divided by its real interval; unknown interval:
+    no reading, so nothing new and a holding is kept). The mapped perpetual needs min_volume_usd
+    of 24h volume: a proxy on a contract nobody trades goes stale with it. allow_short_proxy
+    (off) would also take the other side, long perpetual / short proxy, when funding pays longs;
+    whether the platform accepts a negative proxy quantity has not been established."""
+
+    name = "X3"
+
+    def claims(self, group, ctx):
+        kinds = {leg.quote.kind for leg in group.legs}
+        if not ("ref" in kinds and "perp" in kinds and not group.lone):
+            return False
+        # v2.4: a pair whose proxy is SHORT belongs to X3_REV when that engine runs
+        return not (ctx.enabled("X3_REV") and all(leg.qty < 0 for leg in group.legs if leg.quote.kind == "ref"))
+
+    def _carry_bp(self, perp_quote, perp_sign, ctx):
+        rate = predicted_funding(perp_quote, ctx.state.now)
+        hours = bn_interval(perp_quote, ctx.state)[0] if perp_quote.venue == "binance" else 1
+        if rate is None or hours is None:
+            return None
+        return float(-perp_sign * rate * BP) / hours          # bp an hour; a short collects a positive rate
+
+    def manage(self, group, ctx):
+        values = [self._carry_bp(leg.quote, 1 if leg.qty > 0 else -1, ctx) for leg in group.legs if leg.quote.kind == "perp"]
+        value = None if any(v is None for v in values) else sum(values)
+        return "exit" if hysteresis(True, value, self.cfg["open_bp"], self.cfg["hold_bp"]) == "exit" else "hold"
+
+    def proposals(self, ctx):
+        out = []
+        for key in sorted(ctx.state.quotes):
+            ref = ctx.state.quotes[key]
+            if ref.kind != "ref":
+                continue
+            perp = ctx.state.quotes.get(ref.raw.get("mapped_instrument"))
+            if perp is None or perp.kind != "perp" or not ctx.entry_ready((ref, perp)):
+                continue
+            if perp.volume is None or perp.volume < D(str(self.cfg["min_volume_usd"])):
+                continue                      # the proxy is priced from this contract: it has to be one that trades
+            for proxy_sign in ((1, -1) if self.cfg["allow_short_proxy"] else (1,)):
+                value = self._carry_bp(perp, -proxy_sign, ctx)
+                if value is None and self.cfg["open_without_prediction"] and proxy_sign == 1:
+                    value = self.cfg["open_bp"]
+                if hysteresis(False, value, self.cfg["open_bp"], self.cfg["hold_bp"]) == "open":
+                    out.append(Proposal(ref.underlying, {ref.id: proxy_sign, perp.id: -proxy_sign}, value))
+                    break
+        return out
+
+
+class X3Reverse(EngineAdapter):
+    """Reverse proxy carry: LONG a Binance perpetual, SHORT the IBKR proxy that is priced from it,
+    while the perpetual's funding is negative (longs are paid). The proxy carries the perpetual's
+    own price and pays no funding, so the pair has no basis; what it earns is the funding.
+
+    New exposure needs, all at once (refusal()):
+      * a proxy (price_source "proxy") mapped to a Binance perpetual on the same underlying;
+      * the perpetual at min_volume_usd of 24h volume or more;
+      * a funding interval that is known (never a guess) and not contradicted: a signal, or a
+        table entry the next settlement time confirms against every longer interval;
+      * both quotes fresh (a proxy quote is only accepted by the parser at all while it shows
+        the mapped perpetual's own price and timestamp);
+      * funding, in bp an hour, of at least open_net_bp_h AFTER the round trip (fees, base
+        slippage and impact on both legs, in and out) is spread over horizon_h.
+    A pair is built and left in steps of at most step_imp_bp, the last step included, up to
+    per_pair_cap of equity, and kept while raw funding stays at hold_bp_h or better.
+
+    Off by default: whether a short proxy is charged a borrow fee, and whether the funding lasts,
+    is being established on the external account."""
+
+    name = "X3_REV"
+
+    def __init__(self, cfg: dict):
+        cfg = dict(cfg)
+        cfg["name_cap"] = cfg["per_pair_cap"]
+        cfg["max_impact_bp"] = cfg["step_imp_bp"]
+        super().__init__(cfg)
+
+    @staticmethod
+    def _pair(group):
+        """(perpetual leg, proxy leg) of a two-leg holding, or None."""
+        if len(group.legs) != 2:
+            return None
+        perp = [leg for leg in group.legs if leg.quote.kind == "perp"]
+        ref = [leg for leg in group.legs if leg.quote.kind == "ref"]
+        if len(perp) != 1 or len(ref) != 1 or ref[0].quote.raw.get("mapped_instrument") != perp[0].id:
+            return None
+        return perp[0], ref[0]
+
+    def claims(self, group, ctx):
+        pair = self._pair(group)
+        return pair is not None and pair[0].qty > 0 and pair[1].qty < 0
+
+    def carry_bp_h(self, perp, ctx, held=False):
+        """What a long in this perpetual is paid, bp an hour; None when it cannot be known.
+        The interval is read strictly. For a pair already held an interval that cannot be read
+        is taken as the longest the venue uses: the least the rate can be worth an hour."""
+        rate, hours = predicted_funding(perp, ctx.state.now), bn_interval(perp, ctx.state, strict=True)[0]
+        if hours is None and held:
+            hours = max(INTERVAL_CANDIDATES)
+        if rate is None or hours is None:
+            return None
+        return float(-rate * BP) / hours
+
+    def target_leg_usd(self, quotes, ctx) -> Decimal:
+        limits = [D(str(self.cfg["per_pair_cap"])) * ctx.state.equity / 2]
+        k = max(q.k for q in quotes)
+        if k > 0:
+            limits.append(D(str(self.cfg["tot_imp_bp"])) * D(10) ** 6 / k)
+        return min(limits)
+
+    def round_trip_bp(self, perp, ref, ctx) -> float:
+        """Cost of getting into and out of one unit of the pair, bp of a leg: fee and base slippage
+        on both legs both ways, plus the impact of a full leg capped at one step, four times."""
+        k = max(perp.k, ref.k)
+        impact = min(D(str(self.cfg["step_imp_bp"])), k * self.target_leg_usd((perp, ref), ctx) / D(10) ** 6)
+        return float(2 * (perp.f + ref.f + perp.s + ref.s) + 4 * impact)
+
+    def refusal(self, perp, ref, ctx) -> str:
+        if perp.venue != "binance" or ref.raw.get("price_source") != "proxy" or ref.underlying != perp.underlying:
+            return "not_a_binance_proxy_pair"
+        if perp.volume is None or perp.volume < D(str(self.cfg["min_volume_usd"])):
+            return "low_volume"
+        if bn_interval(perp, ctx.state, strict=True)[0] is None:
+            return "interval_unknown"
+        if perp.k is None or ref.k is None or perp.s is None or ref.s is None or perp.f is None or ref.f is None:
+            return "missing_cost_field"
+        if not ctx.entry_ready((perp, ref)):
+            return "quotes_not_ready"
+        return ""
+
+    def manage(self, group, ctx):
+        pair = self._pair(group)
+        if pair is None:
+            return "hold"
+        value = self.carry_bp_h(pair[0].quote, ctx, held=True)
+        return "exit" if hysteresis(True, value, self.cfg["hold_bp_h"], self.cfg["hold_bp_h"]) == "exit" else "hold"
+
+    def cut_share(self, group, ctx):
+        if self.manage(group, ctx) != "exit":
+            return ZERO, ""
+        if not self.cfg["gradual_exit"] or ctx.tier >= 3:
+            return ONE, "engine_exit"
+        share = capped_step_share(group.legs, self.cfg["step_imp_bp"])
+        return (ONE, "engine_exit") if share >= 1 else (share, "engine_exit_step")
+
+    def proposals(self, ctx):
+        cfg, state, out = self.cfg, ctx.state, []
+        mine = {g.underlying: g for g in ctx.groups if g.owner == self.name}
+        skips = ctx.skips.setdefault(self.name, [])
+        for key in sorted(state.quotes):
+            ref = state.quotes[key]
+            if ref.kind != "ref":
+                continue
+            perp = state.quotes.get(ref.raw.get("mapped_instrument"))
+            if perp is None or perp.kind != "perp" or perp.venue != "binance":
+                continue
+            carry = self.carry_bp_h(perp, ctx)
+            usable = perp.k is not None and ref.k is not None and perp.s is not None and ref.s is not None and perp.f is not None and ref.f is not None
+            if carry is None or not usable:
+                if carry is None and predicted_funding(perp, state.now) is not None and predicted_funding(perp, state.now) < 0:
+                    # it pays longs, but per how many hours is not known: the reason says which way it is unknown
+                    skips.append((ref.underlying, "interval_unknown:" + bn_interval(perp, state, strict=True)[1]))
+                continue
+            net = carry - self.round_trip_bp(perp, ref, ctx) / cfg["horizon_h"]
+            if net < cfg["open_net_bp_h"]:
+                continue
+            why = self.refusal(perp, ref, ctx)
+            if why:
+                skips.append((ref.underlying, why))
+                continue
+            group, base = mine.get(ref.underlying), None
+            if group is not None:
+                pair = self._pair(group)
+                if pair is None or (pair[0].id, pair[1].id) != (perp.id, ref.id) or pair[0].qty != -pair[1].qty:
+                    continue                            # not this pair, or not balanced: left exactly as it is
+                base = {perp.id: pair[0].qty, ref.id: pair[1].qty}
+                if abs(pair[0].qty) * perp.price >= D(str(cfg["hold_frac"])) * self.target_leg_usd((perp, ref), ctx):
+                    continue
+            out.append(Proposal(ref.underlying, {perp.id: 1, ref.id: -1}, net, base=base))
+        return out
+
+    def leg_cap_usd(self, proposal, ctx):
+        quotes = [ctx.state.quotes[k] for k in proposal.legs]
+        held = max((abs(q) * ctx.state.quotes[k].price for k, q in (proposal.base or {}).items()), default=ZERO)
+        limits = [self.target_leg_usd(quotes, ctx) - held]
+        k = max(q.k for q in quotes)
+        if k > 0:
+            limits.append(D(str(self.cfg["step_imp_bp"])) * D(10) ** 6 / k)
+        return min(limits)
+
+
+class X1ADislocation(EngineAdapter):
+    """Market-neutral pair across Binance and Hyperliquid when their funding has come apart.
+
+    Edge, in bp an hour, comes from signals.x1a[underlying].diff_bp_h when an external runner
+    supplies a smoothed BN-minus-HL differential. Otherwise it is read from the two live
+    predictions with the Binance rate divided by its real interval (bn_interval). For a pair
+    already HELD whose interval has become unknown the conservative reading applies (a Binance
+    rate that helps is spread over unknown_benefit_h, one that hurts is charged in full every
+    hour); nothing NEW is ever opened or added on an unknown interval.
+
+    New exposure goes only where refusal() finds nothing to object to, and it is built in hourly
+    steps: see proposals() and leg_cap_usd(). Leaving below the red level uses the same step.
+    """
+
+    name = "X1A"
+
+    def __init__(self, cfg: dict):
+        cfg = dict(cfg)
+        cfg["name_cap"] = cfg["per_pair_cap"]          # the shell's generic names for the same two limits
+        cfg["max_impact_bp"] = cfg["step_imp_bp"]
+        super().__init__(cfg)
+
+    def _pair(self, underlying, ctx):
+        """(Binance contract, native Hyperliquid perpetual) X1A would trade on this underlying."""
+        found = bn_contracts(underlying, ctx.state)
+        return (found[0] if found else None), native_hl(underlying, ctx.state)
+
+    def structural(self, underlying, bn, hl) -> str:
+        """Why this pair is outside X1A's universe whatever the signal, or ''."""
+        if hl.id.count(":") != 1:
+            return "hl_dex_perp"                       # xyz:, io:, para: and every other HIP-3 dex
+        if NON_CRYPTO_UNDERLYING.search(underlying):
+            return "non_crypto_underlying"
+        floor = D(str(self.cfg["min_volume_usd"]))
+        for quote in (bn, hl):
+            if not self.cfg["allow_thin"] and is_thin(quote):
+                return "thin"
+            if quote.volume is None or quote.volume < floor:
+                return "low_volume"
+        return ""
+
+    def refusal(self, underlying, bn, hl, ctx) -> str:
+        """Why no new exposure may go on this pair right now, or ''. Holdings are not judged by this."""
+        why = self.structural(underlying, bn, hl)
+        if why:
+            return why
+        if bn_interval(bn, ctx.state)[0] is None:
+            return "interval_unknown"                  # unknown or conflicting: never opened on a guess
+        if abs(bn.price - hl.price) * 2 * BP > D(str(self.cfg["max_entry_basis_bp"])) * (bn.price + hl.price):
+            return "basis_too_wide"
+        if not ctx.entry_ready((bn, hl)):
+            return "quotes_not_ready"
+        return ""
+
+    def edge_bp_h(self, underlying, bn, hl, side, ctx):
+        """Edge of holding side * (long BN, short HL); None when it cannot be known."""
+        table = ctx.state.signals.get("x1a") if isinstance(ctx.state.signals, dict) else None
+        row = table.get(underlying) if isinstance(table, dict) else None
+        if isinstance(row, dict) and isinstance(row.get("diff_bp_h"), (int, float, Decimal)) and not isinstance(row.get("diff_bp_h"), bool):
+            return -side * float(row["diff_bp_h"])
+        bn_rate, hl_rate = predicted_funding(bn, ctx.state.now), predicted_funding(hl, ctx.state.now)
+        if bn_rate is None or hl_rate is None:
+            return None
+        bn_bp, hl_bp = float(bn_rate * BP), float(hl_rate * BP)
+        bn_leg = -side * bn_bp                              # what the BN leg earns per settlement
+        hours = bn_interval(bn, ctx.state)[0]
+        if hours is not None:
+            bn_leg /= hours
+        elif bn_leg > 0:
+            bn_leg /= self.cfg["unknown_benefit_h"]
+        return bn_leg + side * hl_bp
+
+    def claims(self, group, ctx):
+        venues = {leg.quote.venue for leg in group.legs}
+        return not group.lone and all(leg.quote.kind == "perp" for leg in group.legs) and len(venues) >= 2
+
+    def _held_pair(self, group):
+        by_venue = {leg.quote.venue: leg for leg in group.legs}
+        if len(group.legs) != 2 or set(by_venue) != {"binance", "hyperliquid"}:
+            return None
+        return by_venue["binance"], by_venue["hyperliquid"]
+
+    def manage(self, group, ctx):
+        pair = self._held_pair(group)
+        if pair is None:
+            return "hold"
+        side = 1 if pair[0].qty > 0 else -1
+        value = self.edge_bp_h(group.underlying, pair[0].quote, pair[1].quote, side, ctx)
+        return "exit" if hysteresis(True, value, self.cfg["open_bp_h"], self.cfg["hold_bp_h"]) == "exit" else "hold"
+
+    def cut_share(self, group, ctx):
+        """A faded pair leaves one capped step an hour; from the red level on it leaves at once."""
+        cfg, pair = self.cfg, self._held_pair(group)
+        why = "engine_exit" if self.manage(group, ctx) == "exit" else ""
+        if not why and cfg["exit_ineligible"] and pair is not None and self.structural(group.underlying, pair[0].quote, pair[1].quote):
+            why = "x1a_ineligible"
+        if not why:
+            return ZERO, ""
+        if not cfg["gradual_exit"] or ctx.tier >= 3 or pair is None:
+            return ONE, why
+        # No leg may be moved more than step_imp_bp by one step, the last step included. There is
+        # no minimum on the way out: what is left after a step simply leaves on a later call.
+        share = capped_step_share(group.legs, cfg["step_imp_bp"])
+        if share >= 1:
+            return ONE, why                             # the whole pair fits inside the cap
+        return share, why + "_step"
+
+    def target_leg_usd(self, quotes, ctx) -> Decimal:
+        """What one leg of a full pair is built up to: half the pair cap, no more than tot_imp_bp
+        of impact at today's k, no more than a stop_frac basis move may cost of the loss budget."""
+        cfg, equity = self.cfg, ctx.state.equity
+        k_thin = max(q.k for q in quotes)
+        limits = [D(str(cfg["per_pair_cap"])) * equity / 2, equity * D(str(cfg["loss_budget"])) / D(str(cfg["stop_frac"]))]
+        if k_thin > 0:
+            limits.append(D(str(cfg["tot_imp_bp"])) * D(10) ** 6 / k_thin)
+        return min(limits)
+
+    def proposals(self, ctx):
+        cfg, state, out = self.cfg, ctx.state, []
+        mine = {g.underlying: g for g in ctx.groups if g.owner == self.name}
+        skips = ctx.skips.setdefault(self.name, [])
+        for underlying in sorted({q.underlying for q in state.quotes.values() if q.kind == "perp" and q.venue == "binance"}):
+            bn, hl = self._pair(underlying, ctx)
+            if bn is None:
+                continue
+            # a name with only a dex perpetual on Hyperliquid is still read, so that the refusal is on record
+            ref = hl if hl is not None else ctx.perp_of(underlying, ("hyperliquid",))
+            if ref is None:
+                continue
+            group, base = mine.get(underlying), None
+            if group is not None:
+                pair = self._held_pair(group)
+                if pair is None or (pair[0].id, pair[1].id) != (bn.id, ref.id) or pair[0].qty != -pair[1].qty:
+                    continue                            # not the pair X1A would build today: left exactly as it is
+                sides = (1 if pair[0].qty > 0 else -1,)
+                base = {pair[0].id: pair[0].qty, pair[1].id: pair[1].qty}
+            else:
+                sides = (1, -1)
+            edge, side = max(((self.edge_bp_h(underlying, bn, ref, side, ctx), side) for side in sides),
+                             key=lambda x: (x[0] is not None, x[0] or 0.0))
+            if hysteresis(False, edge, cfg["open_bp_h"], cfg["hold_bp_h"]) != "open":
+                continue
+            why = self.refusal(underlying, bn, ref, ctx)
+            if why:
+                skips.append((underlying, why))
+                continue
+            if bn.k is None or ref.k is None:
+                skips.append((underlying, "missing_cost_field"))
+                continue
+            if base is not None:
+                leg_usd = abs(base[bn.id]) * max(bn.price, ref.price)
+                if leg_usd >= D(str(cfg["hold_frac"])) * self.target_leg_usd((bn, ref), ctx):
+                    continue                            # close enough to target: exact hold, no drift trades
+            out.append(Proposal(underlying, {bn.id: side, ref.id: -side}, edge, edge_bp=edge * cfg["horizon_h"], base=base))
+        return out
+
+    def leg_cap_usd(self, proposal, ctx):
+        """One step of one leg: what is left to the target, step_imp_bp of impact on the thinner
+        leg, and N* (a step never spends more than half its own net edge on impact)."""
+        quotes = [ctx.state.quotes[k] for k in proposal.legs]
+        held = max((abs(q) * ctx.state.quotes[k].price for k, q in (proposal.base or {}).items()), default=ZERO)
+        limits = [self.target_leg_usd(quotes, ctx) - held, nstar_usd(proposal.edge_bp, quotes)]
+        k_thin = max(q.k for q in quotes)
+        if k_thin > 0:
+            limits.append(D(str(self.cfg["step_imp_bp"])) * D(10) ** 6 / k_thin)
+        return min(limits)
+
+
+class X4Trend(EngineAdapter):
+    """Light, volatility-targeted trend on single perpetuals, from recent_marks only.
+    With no recent_marks it proposes nothing and leaves what it holds alone."""
+
+    name = "X4"
+
+    def _value(self, quote, sign, ctx):
+        z = ctx.z(quote.id, self.cfg)
+        return None if z is None else sign * z[0]
+
+    def claims(self, group, ctx):
+        if not (group.lone and len(group.legs) == 1 and group.legs[0].quote.kind == "perp"):
+            return False
+        if not ctx.enabled("X2"):
+            return True
+        leg = group.legs[0]
+        value = self._value(leg.quote, 1 if leg.qty > 0 else -1, ctx)
+        return value is not None and value >= self.cfg["z_hold"]
+
+    def manage(self, group, ctx):
+        leg = group.legs[0]
+        value = self._value(leg.quote, 1 if leg.qty > 0 else -1, ctx)
+        return "exit" if hysteresis(True, value, self.cfg["z_open"], self.cfg["z_hold"]) == "exit" else "hold"
+
+    def proposals(self, ctx):
+        out = []
+        for underlying in sorted({q.underlying for q in ctx.state.quotes.values() if q.kind == "perp"}):
+            quote = ctx.perp_of(underlying, self.cfg["venues"])
+            z = ctx.z(quote.id, self.cfg) if quote is not None else None
+            if z is None or not ctx.entry_ready((quote,)):
+                continue
+            if hysteresis(False, abs(z[0]), self.cfg["z_open"], self.cfg["z_hold"]) == "open":
+                daily = z[1] * math.sqrt(24.0)
+                equity = float(ctx.state.equity)
+                size = min(equity * self.cfg["risk_bp"] / 1e4 / daily, equity * self.cfg["loss_budget"] / (self.cfg["stop_vols"] * daily))
+                out.append(Proposal(underlying, {quote.id: 1 if z[0] > 0 else -1}, abs(z[0]), max_leg_usd=D(str(size))))
+        return out
+
+
+class X2CrossSection(EngineAdapter):
+    """Binance-only cross-section from the Codex-2 candidate (x2_basket), pool rule "A":
+    Binance USDT perpetuals that have a native Hyperliquid perpetual on the same underlying, one
+    pair per underlying, the 40 most liquid by Binance 24h volume; ranked half on predicted daily
+    funding and half on cross-venue basis; long the lowest 10, short the highest 10, keep a name
+    while it is in the top 20 of its side, judge only at 00/06/12/18 UTC, and never resize a
+    holding unless it is 1.5 times over its signal limit. A missing Hyperliquid leg is never
+    replaced by an oracle or index price; with fewer than 40 names nothing is judged.
+
+    Kept out of the pool: any underlying X1A holds, and any whose funding differential is at or
+    past exclude_diff_bp_h. Those are X1A's to trade; an X2 leg already on such a name is closed.
+    """
+
+    name = "X2"
+    tag = "x2"                                # prefix of this engine's cut reasons
+
+    def basket(self, rows, mine, equity, hour):
+        cfg = self.cfg
+        return x2_basket(rows, mine, equity, hour, D(str(cfg["budget"])), cfg["phase"], cfg["tails"])
+
+    def rows(self, ctx):
+        """(rows by Binance instrument, underlyings kept out for X1A, this engine's holdings,
+        the Hyperliquid reference quote behind each row)."""
+        state, cfg = ctx.state, self.cfg
+        held = {g.legs[0].id: g.legs[0].qty for g in ctx.groups if g.owner == self.name}
+        x1a_names = {g.underlying for g in ctx.groups if g.owner == "X1A"}
+        chosen, excluded = {}, set()
+        for key in sorted(state.quotes):
+            quote = state.quotes[key]
+            if quote.kind != "perp" or quote.venue != "binance":
+                continue
+            # the differential is read against the leg X1A itself would pair this contract with
+            hl = native_hl(quote.underlying, state)
+            diff = funding_diff_bp_h(quote.underlying, quote, hl, state)
+            if quote.underlying in x1a_names or (diff is not None and abs(diff) >= cfg["exclude_diff_bp_h"]):
+                excluded.add(quote.underlying)
+                continue
+            symbol = _bn_symbol(key)
+            if symbol is None or not symbol.endswith("USDT") or hl is None:
+                continue                      # USDT contracts with a native two-venue quote only
+            if not cfg["allow_thin"] and is_thin(quote):
+                continue                      # optional: keep to legs the platform does not flag thin
+            rate, hours = predicted_funding(quote, state.now), bn_interval(quote, state)[0]
+            if rate is None or hours is None or quote.volume is None or quote.volume <= 0 or quote.k is None or quote.k <= 0:
+                continue                      # unknown interval or prediction: skipped, never guessed
+            basis = 20000 * (quote.price - hl.price) / (quote.price + hl.price)
+            if abs(basis) > D(str(cfg["basis_max_bp"])):
+                continue                      # not the same unit on the two venues, or a broken quote
+            row = (quote.price, quote.volume, quote.k, D(240000) * rate / hours, basis)
+            best = chosen.get(quote.underlying)
+            rank = (key in held, quote.volume)
+            if best is None or rank > best[0]:
+                chosen[quote.underlying] = (rank, key, row, hl)
+        return ({key: row for _, key, row, _ in chosen.values()}, excluded, held,
+                {key: hl for _, key, _, hl in chosen.values()})
+
+    def _plan(self, ctx):
+        if self.name not in ctx._x2:
+            state, cfg = ctx.state, self.cfg
+            rows, excluded, held, partner = self.rows(ctx)
+            mine = {k: v for k, v in held.items() if state.quotes[k].underlying not in excluded}
+            hour = state.now // HOUR_MS
+            if cfg["cold_start"] and not held:
+                hour = cfg["phase"]           # nothing on at all: judge now; with one leg on, the six-hour grid rules again
+            ctx._x2[self.name] = (self.basket(rows, mine, state.equity, hour), excluded, held, partner)
+        return ctx._x2[self.name]
+
+    def claims(self, group, ctx):
+        """X5, ROOF and X2 all hold lone Binance perpetuals and nothing in the snapshot tells their
+        legs apart. Asked in that order, each takes the legs inside its own keep band; the last
+        one that is switched on takes whatever is left."""
+        leg = group.legs[0]
+        if not (group.lone and len(group.legs) == 1 and leg.quote.kind == "perp" and leg.quote.venue == "binance"):
+            return False
+        later = SINGLE_LEG_ENGINES[SINGLE_LEG_ENGINES.index(self.name) + 1:]
+        if not any(ctx.enabled(name) for name in later):
+            return True
+        longs, shorts = self.band(ctx)
+        return leg.id in (longs if leg.qty > 0 else shorts)
+
+    def band(self, ctx):
+        """(long keep band, short keep band) of this engine's own ranking. X2 is last in the
+        chain and is never asked."""
+        return set(), set()
+
+    def cut_share(self, group, ctx):
+        basket, excluded, _, _ = self._plan(ctx)
+        leg = group.legs[0]
+        if group.underlying in excluded:
+            return ONE, self.tag + "_excluded_for_x1a"
+        if basket is None:
+            return ZERO, ""
+        new = basket.get(leg.id, ZERO)
+        if new == leg.qty:
+            return ZERO, ""
+        if not new or (new > 0) != (leg.qty > 0):
+            return ONE, self.tag + "_rank_exit"
+        return (ONE - abs(new) / abs(leg.qty), self.tag + "_resize") if abs(new) < abs(leg.qty) else (ZERO, "")
+
+    def proposals(self, ctx):
+        basket, _, held, partner = self._plan(ctx)
+        if basket is None:
+            return []
+        out, seen = [], {1: 0, -1: 0}
+        for key, qty in basket.items():           # insertion order is the candidate's own rank order
+            if key in held:
+                continue
+            side = 1 if qty > 0 else -1
+            quote = ctx.state.quotes[key]
+            if ctx.entry_ready((quote, partner[key])):       # both prices behind the rank are fresh and in step
+                out.append(Proposal(quote.underlying, {key: side}, -seen[side], fixed_qty=abs(qty)))
+            seen[side] += 1
+        return out
+
+
+class X5VolRatio(X2CrossSection):
+    """Where a coin trades: Hyperliquid 24h volume over Binance 24h volume, an exact Decimal ratio.
+    Long on Binance the 10 names with the highest ratio, short the 10 with the lowest; everything
+    else is X2's frame (x5_basket). Only the two volumes are read: no funding interval is needed,
+    and a missing funding prediction costs nothing but the size shrink on that name.
+
+    The pool is X2's rule A without the funding requirement: Binance USDT perpetuals on a crypto
+    underlying with a native Hyperliquid perpetual, one pair per underlying, names X1A holds or
+    would trade kept out.
+
+    Run instead of X2, it owns every lone Binance perpetual. Run next to X2, the two cannot be
+    told apart by anything in the snapshot, so a leg is X5's while it sits in X5's keep band
+    (top 20 of its side) and X2's otherwise.
+    """
+
+    name = "X5"
+    tag = "x5"
+
+    def basket(self, rows, mine, equity, hour):
+        cfg = self.cfg
+        return x5_basket(rows, mine, equity, hour, D(str(cfg["budget"])), cfg["phase"], cfg["shrink"], D(str(cfg["min_leg_usd"])))
+
+    def rows(self, ctx):
+        state, cfg = ctx.state, self.cfg
+        held = {g.legs[0].id: g.legs[0].qty for g in ctx.groups if g.owner == self.name}
+        x1a_names = {g.underlying for g in ctx.groups if g.owner == "X1A"}
+        floor = D(str(cfg["min_volume_usd"]))
+        chosen, excluded = {}, set()
+        for key in sorted(state.quotes):
+            quote = state.quotes[key]
+            if quote.kind != "perp" or quote.venue != "binance":
+                continue
+            hl = native_hl(quote.underlying, state)
+            diff = funding_diff_bp_h(quote.underlying, quote, hl, state)
+            if quote.underlying in x1a_names or (diff is not None and abs(diff) >= cfg["exclude_diff_bp_h"]):
+                excluded.add(quote.underlying)
+                continue
+            symbol = _bn_symbol(key)
+            if symbol is None or not symbol.endswith("USDT") or hl is None or NON_CRYPTO_UNDERLYING.search(quote.underlying):
+                continue
+            if not cfg["allow_thin"] and is_thin(quote):
+                continue
+            if quote.volume is None or quote.volume <= 0 or quote.volume < floor or quote.k is None or quote.k <= 0:
+                continue
+            if hl.volume is None or hl.volume < 0:
+                continue                      # the ratio needs both volumes; a missing one is not a zero
+            basis = 20000 * (quote.price - hl.price) / (quote.price + hl.price)
+            if abs(basis) > D(str(cfg["basis_max_bp"])):
+                continue
+            rate, hours = predicted_funding(quote, state.now), bn_interval(quote, state)[0]
+            daily = D(240000) * rate / hours if rate is not None and hours is not None else None
+            row = (quote.price, quote.volume, quote.k, hl.volume / quote.volume, daily, basis)
+            best = chosen.get(quote.underlying)
+            rank = (key in held, quote.volume)
+            if best is None or rank > best[0]:
+                chosen[quote.underlying] = (rank, key, row, hl)
+        return ({key: row for _, key, row, _ in chosen.values()}, excluded, held,
+                {key: hl for _, key, _, hl in chosen.values()})
+
+    def band(self, ctx):
+        """(long keep band, short keep band) by ratio alone, whatever is held. Used only to share
+        lone Binance legs with X2; it is asked while holdings are still being classified."""
+        if "X5:band" not in ctx._x2:
+            rows = self.rows(ctx)[0]
+            pool = sorted(rows, key=lambda s: (-rows[s][1], s))[:40]
+            order = sorted(pool, key=lambda s: (-rows[s][3], s))
+            ctx._x2["X5:band"] = (set(order[:20]), set(order[::-1][:20])) if len(rows) >= 40 else (set(), set())
+        return ctx._x2["X5:band"]
+
+
+
+class RoofCrossSection(X2CrossSection):
+    """ROOF: where a coin's SPOT trades by quote currency. R = USDC spot volume over USDT
+    spot volume on Binance; u = ln(R / center); score = min(u, -right_slope * u). The score peaks
+    where R equals center (10%): a coin whose USDC market is nearly dead is marked down hard, one
+    whose USDC market is overheated mildly. Long the 10 highest scores, short the 10 lowest, on
+    the USDT perpetual, equal weight, judged once a day (roof_basket).
+
+    A name is ranked only when its USDT perpetual and both spot markets carry a 24h volume with
+    ONE volume_end_ms that is at most max_volume_age_h old. A sample a day late turned the result
+    negative in the signal's own tests, so a stale or unsynchronised volume drops the name, and with
+    fewer than 40 names nothing is judged."""
+
+    name = "ROOF"
+    tag = "roof"
+
+    def basket(self, rows, mine, equity, hour):
+        cfg = self.cfg
+        return roof_basket(rows, mine, equity, hour, D(str(cfg["budget"])), cfg["phase"], int(cfg["period_h"]), D(str(cfg["min_leg_usd"])))
+
+    def _volume(self, quote, now):
+        """(24h volume, its end stamp) when the sample is positive and fresh enough, else None."""
+        end = quote.volume_end
+        if quote.volume is None or quote.volume <= 0 or end is None or not 0 <= now - end <= int(self.cfg["max_volume_age_h"]) * HOUR_MS:
+            return None
+        return quote.volume, end
+
+    def rows(self, ctx):
+        state, cfg = ctx.state, self.cfg
+        held = {g.legs[0].id: g.legs[0].qty for g in ctx.groups if g.owner == self.name}
+        x1a_names = {g.underlying for g in ctx.groups if g.owner == "X1A"}
+        spots = {}
+        for key in sorted(state.quotes):
+            quote = state.quotes[key]
+            if quote.kind == "spot" and quote.venue == "binance" and key.startswith("binance:spot:") and key[-4:] in ("USDT", "USDC"):
+                best = spots.get((quote.underlying, key[-4:]))
+                if best is None or (quote.volume or ZERO) > (best.volume or ZERO):
+                    spots[(quote.underlying, key[-4:])] = quote
+        chosen, excluded = {}, set()
+        for key in sorted(state.quotes):
+            quote = state.quotes[key]
+            if quote.kind != "perp" or quote.venue != "binance":
+                continue
+            diff = funding_diff_bp_h(quote.underlying, quote, native_hl(quote.underlying, state), state)
+            if quote.underlying in x1a_names or (diff is not None and abs(diff) >= cfg["exclude_diff_bp_h"]):
+                excluded.add(quote.underlying)
+                continue
+            symbol = _bn_symbol(key)
+            if symbol is None or not symbol.endswith("USDT") or NON_CRYPTO_UNDERLYING.search(quote.underlying):
+                continue
+            if not cfg["allow_thin"] and is_thin(quote):
+                continue
+            usdt, usdc = spots.get((quote.underlying, "USDT")), spots.get((quote.underlying, "USDC"))
+            if usdt is None or usdc is None or quote.k is None or quote.k <= 0:
+                continue                      # the score needs both spot markets
+            perp_v, usdt_v, usdc_v = self._volume(quote, state.now), self._volume(usdt, state.now), self._volume(usdc, state.now)
+            if perp_v is None or usdt_v is None or usdc_v is None or not perp_v[1] == usdt_v[1] == usdc_v[1]:
+                continue                      # a missing, stale or unsynchronised sample: not ranked
+            with localcontext(Context(prec=40)):
+                u = (usdc_v[0] / usdt_v[0]).ln() - D(str(cfg["center"])).ln()
+                score = min(u, -D(str(cfg["right_slope"])) * u)
+            row = (quote.price, perp_v[0], quote.k, score)
+            best = chosen.get(quote.underlying)
+            rank = (key in held, perp_v[0])
+            if best is None or rank > best[0]:
+                chosen[quote.underlying] = (rank, key, row, quote)
+        return ({key: row for _, key, row, _ in chosen.values()}, excluded, held,
+                {key: quote for _, key, _, quote in chosen.values()})
+
+    def band(self, ctx):
+        if "ROOF:band" not in ctx._x2:
+            rows = self.rows(ctx)[0]
+            pool = sorted(rows, key=lambda s: (-rows[s][1], s))[:40]
+            order = sorted(pool, key=lambda s: (-rows[s][3], s))
+            ctx._x2["ROOF:band"] = (set(order[:20]), set(order[::-1][:20])) if len(rows) >= 40 else (set(), set())
+        return ctx._x2["ROOF:band"]
+
+
+class SeedAnchor(EngineAdapter):
+    """Eligibility seed. The season counts hours with a position on; an account whose engines are
+    all waiting or paused holds nothing. With this on, a book that would otherwise be empty holds
+    `usd` worth of `instrument`, long. The seed is dropped as soon as anything else is on, so it
+    never keeps an engine off its underlying for more than one call."""
+
+    name = "SEED"
+
+    def claims(self, group, ctx):
+        leg = group.legs[0]
+        return (group.lone and len(group.legs) == 1 and leg.id == self.cfg["instrument"] and leg.qty > 0
+                and leg.qty * leg.quote.price <= D(str(self.cfg["max_usd"])))
+
+    def cut_share(self, group, ctx):
+        return (ONE, "seed_not_needed") if any(g is not group for g in ctx.groups) else (ZERO, "")
+
+    def proposals(self, ctx):
+        quote = ctx.state.quotes.get(self.cfg["instrument"])
+        if ctx.groups or quote is None or quote.kind != "perp" or not ctx.entry_ready((quote,)):
+            return []
+        qty = _truncate(D(str(self.cfg["usd"])) / quote.price)
+        return [Proposal(quote.underlying, {quote.id: 1}, 0, fixed_qty=qty, min_usd=ZERO)] if qty > 0 else []
+
+
+ADAPTERS = {"SEED": SeedAnchor, "X3": X3Anchor, "X3_REV": X3Reverse, "X1A": X1ADislocation, "X4": X4Trend,
+            "X5": X5VolRatio, "ROOF": RoofCrossSection, "X2": X2CrossSection}
+
+
+def make_adapters(config: dict) -> list:
+    return [ADAPTERS[name](config[name]) for name in ENGINE_ORDER if config.get(name, {}).get("enabled")]
+
+
+def classify(groups: list, adapters: list, ctx: Ctx) -> None:
+    """Give every group at most one owner, asking engines in ENGINE_ORDER."""
+    for group in groups:
+        for adapter in adapters:
+            if adapter.claims(group, ctx):
+                group.owner, group.sleeve = adapter.name, adapter.sleeve
+                break
+
+
+# =======================================================================================
+# V2-C. Exits: requested cuts, then synchronous slices that the account can pay for
+# =======================================================================================
+def requested_cuts(state, groups: list, adapters: list, ctx: Ctx, notes: dict) -> dict:
+    """Share of each group to cut on this call, from the ladder, the engines, the per-trade loss
+    budget and cap drift. Groups that get no entry here are copied at their exact quantity."""
+    equity, tier = state.equity, ctx.tier
+    by_name = {a.name: a for a in adapters}
+    cuts = {}
+
+    def cut(group, share, why):
+        if share > cuts.get(group.underlying, ZERO):
+            cuts[group.underlying] = min(ONE, share)
+            notes[group.underlying] = why
+
+    if tier >= 4:
+        for group in groups:
+            cut(group, ONE, "lock")
+        return cuts
+    anchor = [g for g in groups if g.sleeve == "anchor"]
+    alpha = [g for g in groups if g.sleeve != "anchor"]            # engines' alpha and anything unowned
+    for group in groups:
+        adapter = by_name.get(group.owner)
+        if adapter is None:
+            if group.lone:
+                cut(group, ONE, "unowned_lone_leg")
+            continue
+        share, why = adapter.cut_share(group, ctx)
+        if share > 0:
+            cut(group, share, why)
+        budget = D(str(adapter.cfg["loss_budget"])) * equity
+        if group.upnl is not None and group.upnl <= -budget:
+            cut(group, ONE, "loss_budget")
+        cap = D(str(adapter.cfg["name_cap"])) * equity
+        if not adapter.cfg.get("own_limits") and group.gross > cap * DRIFT_BAND:
+            cut(group, ONE - cap / group.gross, "name_cap_drift")
+    if tier >= 3:
+        for group in alpha:
+            cut(group, ONE, "red")
+        total = sum((g.gross for g in anchor), ZERO)
+        if total > RED_GROSS_CAP * equity:
+            for group in anchor:
+                cut(group, ONE - RED_GROSS_CAP * equity / total * SIZING_MARGIN, "red_cap")
+    elif tier == 2:
+        for group in alpha:
+            cut(group, ORANGE_CUT, "orange")
+    limits = ((anchor, ctx.budget["anchor"], "sleeve_cap_drift"), ([g for g in alpha if g.owner], ctx.budget["alpha"], "sleeve_cap_drift"),
+              (groups, ctx.budget["total"], "total_cap_drift"))
+    for members, cap, why in limits:
+        left = sum((g.gross * (ONE - cuts.get(g.underlying, ZERO)) for g in members), ZERO)
+        if left > cap * equity * DRIFT_BAND:
+            for group in members:
+                kept = ONE - cuts.get(group.underlying, ZERO)
+                cut(group, ONE - kept * cap * equity / left, why)
+    left = sum((g.gross * (ONE - cuts.get(g.underlying, ZERO)) for g in groups), ZERO)
+    if left > GROSS_BUFFER * equity:            # the platform bound is not a band: bring it back inside
+        for group in groups:
+            kept = ONE - cuts.get(group.underlying, ZERO)
+            cut(group, ONE - kept * GROSS_BUFFER * equity / left * SIZING_MARGIN, "platform_gross")
+    if ctx.dd_cap is not None:                  # v2.4: the drawdown budget, exact after its own cost
+        table, ctx.dd_state = dd_budget_cuts(state, groups, by_name, cuts, ctx)
+        for group in groups:
+            cut(group, table.get(group.underlying, ZERO), "dd_budget")
+    return cuts
+
+
+def dd_counted(group) -> bool:
+    return (group.sleeve or "alpha") not in DD_BUDGET["exempt_sleeves"]
+
+
+def dd_step_cap(group, adapter, ctx) -> Decimal:
+    """Most of a holding the drawdown budget may take on one call. An engine that leaves in
+    capped steps keeps its cap below the red level: the ceiling does not buy a faster exit
+    with a price move the engine itself would refuse."""
+    if adapter is None or not adapter.cfg.get("gradual_exit") or ctx.tier >= 3 or not DD_BUDGET["respect_step_cap"]:
+        return ONE
+    return capped_step_share(group.legs, adapter.cfg["step_imp_bp"])
+
+
+def dd_budget_cuts(state, groups: list, by_name: dict, cuts: dict, ctx: Ctx):
+    """(share to cut per underlying, state) that brings the counted gross under dd_limit_usd().
+
+    The limit is taken on the equity left after the exact cost of EVERY reduction on this call,
+    the ones asked for above included. One common extra share goes on every counted group, on
+    top of what it is already cut by; quantities are truncated toward zero, so what is kept is
+    never more than the share says. The smallest such share is found by fixed-point steps (each
+    one re-prices the whole reduction), then by bisection when those do not settle.
+    state: "within" nothing to do; "cut" the targets fit; "over" they do not, because a capped
+    step or a price move nobody may pay is in the way. Nothing is opened on a "cut" or "over" call.
+    """
+    counted = [g for g in groups if dd_counted(g)]
+    caps = {g.underlying: dd_step_cap(g, by_name.get(g.owner), ctx) for g in counted}
+    total = ctx.budget["total"]
+
+    def shares(extra):
+        table = dict(cuts)
+        if extra > 0:
+            for group in counted:
+                base = table.get(group.underlying, ZERO)
+                wanted = ONE - (ONE - base) * (ONE - extra)
+                table[group.underlying] = max(base, min(wanted, caps[group.underlying]))
+        return table
+
+    def outcome(extra):
+        table, kept, spent = shares(extra), ZERO, ZERO
+        for group in groups:
+            share = table.get(group.underlying, ZERO)
+            made = _reduce_group(group.legs, share, False) if share > 0 else None
+            if made is not None:
+                spent += made[1]
+            if dd_counted(group):
+                kept += group.gross if made is None else sum((abs(made[0][leg.id]) * leg.quote.price for leg in group.legs), ZERO)
+        return kept, dd_limit_usd(state.equity - spent, state, total)
+
+    kept, limit = outcome(ZERO)
+    if kept <= limit:
+        return {}, "within"
+    extra, fits = ZERO, False
+    for _ in range(int(DD_BUDGET["solve_steps"])):
+        extra = ONE if limit <= 0 else ONE - (ONE - extra) * limit / kept
+        kept, limit = outcome(extra)
+        fits = kept <= limit
+        if fits or extra >= 1:
+            break
+    if not fits and extra < 1:
+        low, extra = extra, ONE
+        kept, limit = outcome(ONE)
+        fits = kept <= limit
+        if fits:
+            for _ in range(48):                 # keeps the invariant: extra fits, low does not
+                mid = (low + extra) / 2
+                kept, limit = outcome(mid)
+                if kept <= limit:
+                    extra = mid
+                else:
+                    low = mid
+    table = shares(extra)
+    return {g.underlying: table.get(g.underlying, ZERO) for g in counted}, ("cut" if fits else "over")
+
+
+def dd_fits(state, groups: list, targets: dict, spent: Decimal, ctx: Ctx) -> bool:
+    """Whether the counted book, with these targets in place of what is held, is under the
+    ceiling on the equity left after spent."""
+    kept = sum((abs(targets.get(leg.id, leg.qty)) * leg.quote.price for g in groups if dd_counted(g) for leg in g.legs), ZERO)
+    return kept <= dd_limit_usd(state.equity - spent, state, ctx.budget["total"])
+
+
+def build_cuts(state, cuts: dict, unknown: bool):
+    """(reduce_only targets, cost) for one synchronous slice of the requested cuts, or None.
+
+    Slices run from the whole request down to 1% of it. A slice that trades a share s of the
+    request needs about 1/s equal steps to finish it, so it is costed as that whole schedule.
+    Taken, in this order:
+      1. the largest slice whose whole schedule fits in EXIT_BUDGET_SHARE of what is left above
+         the line AND leaves EXIT_RESERVE of the peak above the line untouched;
+      2. the largest whose schedule fits in EXIT_BUDGET_SHARE of what is left;
+      3. the largest whose schedule fits in all of it;
+      4. the largest single step that still leaves LINE_MARGIN above the line;
+      5. the largest single step that does not cross the line.
+    Spending the buffer on one big slice and then being unable to move is what rule 1 avoids.
+    The reserve is a fixed level, not a share of what is left: a share alone is re-taken from a
+    smaller remainder on every stateless call and walks the account down to the line step by step.
+    Past the line already, the full cut goes out.
+    """
+    groups = _groups(state)
+    equity, peak = state.equity, state.peak
+    doomed = peak is not None and breached(equity, peak)
+    room = None if peak is None else equity - (LINE + LINE_MARGIN) * peak
+    found, seen = {}, set()
+    wanted = sum((cuts[name] * abs(leg.qty) * leg.quote.price for name in cuts if name in groups and cuts[name] > 0
+                  for leg in groups[name]), ZERO)
+    for scale in SLICE_GRID + SLICE_GRID_FINE:
+        targets, spent, traded = {}, ZERO, ZERO
+        for name in sorted(cuts):
+            share = cuts[name] * scale
+            if share <= 0 or name not in groups:
+                continue
+            made = _reduce_group(groups[name], share, unknown)
+            if made is not None:
+                targets.update(made[0])
+                spent += made[1]
+                traded += made[2]
+        mark = tuple(sorted(targets.items()))
+        if not targets or mark in seen:
+            continue
+        seen.add(mark)
+        try:
+            check_reduce_only(state.legs, targets, state.quotes)
+        except NoSafeDecision:
+            continue
+        if doomed or peak is None:
+            return targets, spent
+        e_post = equity - spent
+        # steps of this size the whole request would take: counted on what the slice really
+        # trades, because a group whose price would move too far is cut by less than asked
+        planned = spent * math.ceil(wanted / traded) if traded > 0 else spent
+        if planned <= min(EXIT_BUDGET_SHARE * room, room - EXIT_RESERVE * peak):
+            return targets, spent
+        if 2 not in found and planned <= EXIT_BUDGET_SHARE * room:
+            found[2] = (targets, spent)
+        if 3 not in found and planned <= room:
+            found[3] = (targets, spent)
+        if 4 not in found and keeps_margin(e_post, peak):
+            found[4] = (targets, spent)
+        if 5 not in found and e_post > 0 and not breached(e_post, peak):
+            found[5] = (targets, spent)
+    return found.get(2) or found.get(3) or found.get(4) or found.get(5)
+
+
+# =======================================================================================
+# V2-D. Entries: exact cost, sleeve budgets, per-engine pause switches
+# =======================================================================================
+class Usage:
+    """Gross already committed, by sleeve, engine, venue and underlying, plus cost paid so far."""
+
+    __slots__ = ("total", "sleeve", "engine", "venue", "names", "spent", "book", "gap")
+
+    def __init__(self):
+        self.total, self.spent = ZERO, ZERO
+        self.sleeve, self.engine, self.venue, self.names = {}, {}, {}, set()
+        self.book, self.gap = {}, {}             # gap: engine -> [long, short, rate] on its unhedged legs
+
+    def add(self, sleeve, engine, legs, gap_rate=None):
+        for quote, qty in legs:
+            value = abs(qty) * quote.price
+            self.total += value
+            self.sleeve[sleeve] = self.sleeve.get(sleeve, ZERO) + value
+            self.engine[engine] = self.engine.get(engine, ZERO) + value
+            self.venue[quote.venue] = self.venue.get(quote.venue, ZERO) + value
+            self.names.add(quote.underlying)
+            self.book[quote.id] = qty
+            if gap_rate:
+                row = self.gap.setdefault(engine, [ZERO, ZERO, D(str(gap_rate))])
+                row[0 if qty > 0 else 1] += value
+
+    def gap_usd(self) -> Decimal:
+        return sum((rate * max(longs, shorts) for longs, shorts, rate in self.gap.values()), ZERO)
+
+
+def stressed_exit(book: dict, state):
+    """(cost, worst leg offset in bp) of closing the whole book in ONE step with every impact
+    coefficient multiplied by STRESS_EXIT_K_MULT. (None, None) when some leg could not be closed."""
+    total, worst = ZERO, ZERO
+    for key in sorted(book):
+        qty = book[key]
+        if not qty:
+            continue
+        quote = state.quotes.get(key)
+        if quote is None or quote.s is None or quote.f is None:
+            return None, None
+        price, k = quote.price, (quote.k if quote.k is not None else K_MAX) * STRESS_EXIT_K_MULT
+        base = price * quote.s / BP
+        if quote.kind == "spot" and quote.bid is not None and quote.ask is not None:
+            base = max(base, (quote.ask - quote.bid) / 2)
+        offset = base + price * k * abs(qty) * price / D(10) ** 10
+        if offset >= price:
+            return None, None
+        fill = price - offset if qty > 0 else price + offset
+        total += abs(qty) * offset + abs(qty) * fill * quote.f / BP
+        worst = max(worst, offset / price * BP)
+    return total, worst
+
+
+def exit_check(book: dict, e_post: Decimal, gap_usd: Decimal, state) -> str:
+    """Why this book must not be grown, or ''. Asked before every new position.
+
+    From the lock level (2.45%) there are 55 bp of the peak to the line. The whole book has to be
+    closable in one step, under stressed impact, for less than that minus the margin, with no leg
+    past the per-leg exit limit. And today's distance to the line has to cover a same-direction
+    gap on the unhedged legs plus that exit plus the margin.
+    """
+    if state.peak is None:
+        return "no_peak"
+    spent, worst = stressed_exit(book, state)
+    if spent is None:
+        return "leg_cannot_exit"
+    if worst > MAX_REDUCE_OFFSET_BP:
+        return "leg_exit_offset"
+    margin = LINE_MARGIN * state.peak
+    if spent + margin > LOCK_BUFFER * state.peak:
+        return "lock_exit_cost"
+    if not e_post - LINE * state.peak > gap_usd + spent + margin:
+        return "gap_plus_exit"
+    return ""
+
+
+def engine_cap_usd(adapter, adapters: list, usage: Usage, paused: dict, equity: Decimal, budget: dict) -> Decimal:
+    """What this engine may hold. An engine with budget_max may go past its base budget, but only
+    into room no other engine is entitled to right now: a running engine keeps its whole base
+    budget reserved, a paused one only what it already holds."""
+    base = D(str(adapter.cfg["budget"])) * equity
+    if "budget_max" not in adapter.cfg:
+        return base
+    reserved = ZERO
+    for other in adapters:
+        if other is not adapter:
+            used = usage.engine.get(other.name, ZERO)
+            reserved += used if paused.get(other.name) else max(used, D(str(other.cfg["budget"])) * equity)
+    return max(base, min(D(str(adapter.cfg["budget_max"])) * equity, budget["total"] * equity - reserved))
+
+
+def engine_paused(adapter, groups: list, e_post: Decimal, state) -> str:
+    """Why this engine may open nothing new right now, or ''. Each engine is judged on its own
+    drawdown level and its own open loss; one engine's trouble never pauses another."""
+    if drawdown_reached(e_post, state.peak, adapter.cfg["pause_new_dd_bp"]):
+        return "drawdown_level"
+    known = [g.upnl for g in groups if g.owner == adapter.name and g.upnl is not None]
+    if known and sum(known, ZERO) <= -D(str(adapter.cfg["engine_stop"])) * state.equity:
+        return "engine_open_loss"
+    return ""
+
+
+def size_proposal(adapter, proposal: Proposal, usage: Usage, ctx: Ctx, cap_usd: Decimal, shrink=ONE):
+    """((targets, legs, cost), '') for one proposal, or (None, reason). Same base quantity on every
+    leg. targets are resulting holdings; legs are (quote, traded change) and are what is costed."""
+    state, cfg = ctx.state, adapter.cfg
+    quotes = [state.quotes[k] for k in sorted(proposal.legs)]
+    if any(q.k is None or q.s is None or q.f is None for q in quotes):
+        return None, "missing_cost_field"          # an add is never costed on a guess
+    equity = state.equity - usage.spent
+    n = len(quotes)
+    base = proposal.base or {}                      # a top-up is sized as what is ADDED to the holding
+    held_gross = sum((abs(base.get(q.id, ZERO)) * q.price for q in quotes), ZERO)
+    limits = [
+        (D(str(cfg["name_cap"])) * equity - held_gross) / n,
+        (cap_usd - usage.engine.get(adapter.name, ZERO)) / n,
+        (ctx.budget[adapter.sleeve] * equity - usage.sleeve.get(adapter.sleeve, ZERO)) / n,
+        (ctx.budget["total"] * equity - usage.total) / n,
+        (GROSS_BUFFER * equity - usage.total) / n,
+    ]
+    if ctx.dd_cap is not None and adapter.sleeve not in DD_BUDGET["exempt_sleeves"]:
+        counted = usage.total - sum((usage.sleeve.get(name, ZERO) for name in DD_BUDGET["exempt_sleeves"]), ZERO)
+        limits.append((ctx.dd_cap * equity - counted) / n)
+    for quote in quotes:
+        limits.append(VENUE_CAP * equity - usage.venue.get(quote.venue, ZERO))
+        if quote.k > 0:
+            limits.append(D(str(cfg["max_impact_bp"])) * D(10) ** 6 / quote.k)
+    own = adapter.leg_cap_usd(proposal, ctx)
+    if own is not None:
+        limits.append(own)
+    notional = min(limits) * SIZING_MARGIN
+    qty = _truncate(notional / max(q.price for q in quotes)) if notional > 0 else ZERO
+    if proposal.fixed_qty is not None:              # the engine's own exact size, unless a budget is tighter
+        qty = min(qty, proposal.fixed_qty)
+    qty = _truncate(qty * shrink)
+    if qty <= 0 or qty * min(q.price for q in quotes) < (MIN_LEG_USD if proposal.min_usd is None else proposal.min_usd):
+        return None, "no_room"
+    if qty * min(q.price for q in quotes) < D(str(cfg.get("min_step_usd", 0))):
+        return None, "step_below_minimum"
+    targets, legs, spent = {}, [], ZERO
+    try:
+        for quote in quotes:
+            signed = qty * proposal.legs[quote.id]
+            if quote.kind == "spot":
+                return None, "spot_add_disabled"
+            if base and (quote.id not in base or (base[quote.id] > 0) != (signed > 0)):
+                return None, "top_up_side_mismatch"
+            spent += cost(signed, quote).adverse_cost
+            targets[quote.id] = base.get(quote.id, ZERO) + signed
+            legs.append((quote, signed))            # legs carry the traded change; targets the resulting holding
+    except CostError as err:
+        return None, "cost:" + err.reason
+    return (targets, legs, spent), ""
+
+
+def plan_entries(state, adapters: list, groups: list, cut_targets: dict, cut_cost: Decimal, ctx: Ctx, log: list) -> dict:
+    """New positions that fit: engine switch on, engine not paused, room in its budget and in the
+    total, cost charged exactly, the grown book still closable from the lock level, and the
+    account still on the right side of every level afterwards."""
+    if state.peak is None or state.peak < state.equity or state.flagged:
+        return {}
+    usage = Usage()
+    usage.spent = cut_cost
+    by_name = {a.name: a for a in adapters}
+    for group in groups:
+        legs = [(leg.quote, cut_targets.get(leg.id, leg.qty)) for leg in group.legs]
+        owner = by_name.get(group.owner)
+        gap = owner.cfg.get("gap_stress") if owner is not None and group.lone else None
+        usage.add(group.sleeve or "alpha", group.owner or "unowned", [(q, n) for q, n in legs if n], gap)
+    held_names = {g.underlying for g in groups}
+    owner_of = {g.underlying: g.owner for g in groups}
+    e_now = state.equity - usage.spent
+    why = exit_check(usage.book, e_now, usage.gap_usd(), state)
+    if why:
+        log.append(("entries", "blocked:stressed_exit:" + why))      # the book as it stands must not grow
+        return {}
+    if ctx.dd_cap is not None and usage.total > 0:
+        counted = usage.total - sum((usage.sleeve.get(name, ZERO) for name in DD_BUDGET["exempt_sleeves"]), ZERO)
+        if ctx.dd_cap * e_now - counted < D(str(DD_BUDGET["regrow_min"])) * e_now:
+            log.append(("entries", "blocked:dd_budget_regrow"))      # too little room under the ceiling to be worth re-adding
+            return {}
+    paused = {a.name: engine_paused(a, groups, e_now, state) for a in adapters}
+    adds = {}
+    for adapter in sorted(adapters, key=lambda a: a.name == "SEED"):     # the seed is asked last: only if nothing else opened
+        if adapter.name == "SEED" and (adds or usage.total > 0):
+            continue
+        if paused[adapter.name]:
+            log.append((adapter.name, "paused:" + paused[adapter.name]))
+            continue
+        room = int(adapter.cfg["max_new"])
+        if "max_names" in adapter.cfg:
+            room = min(room, int(adapter.cfg["max_names"]) - sum(1 for g in groups if g.owner == adapter.name))
+        gap_rate = adapter.cfg.get("gap_stress")
+        ranked = sorted(adapter.proposals(ctx), key=lambda p: (-p.score, p.underlying))
+        log.extend((adapter.name, name + ":refused:" + why) for name, why in sorted(ctx.skips.get(adapter.name, ())))
+        for proposal in ranked:
+            topup = proposal.base is not None       # adds to this engine's own holding; not a new name
+            if blocked(state, proposal.underlying):
+                continue
+            if topup:
+                if owner_of.get(proposal.underlying) != adapter.name or proposal.base != {k: state.held().get(k) for k in proposal.legs}:
+                    continue
+                if any(k in cut_targets or k in adds for k in proposal.legs):
+                    continue                         # being reduced on this very call: not grown
+            else:
+                if room <= 0:
+                    continue
+                if proposal.underlying in held_names or proposal.underlying in usage.names:
+                    continue
+                if any(k in adds or k in state.held() for k in proposal.legs):
+                    continue
+            cap_usd = engine_cap_usd(adapter, adapters, usage, paused, state.equity - usage.spent, ctx.budget)
+            sized, reason, shrink = None, "", ONE
+            for _ in range(7):                       # full size, then halves, down to 1/64
+                sized, reason = size_proposal(adapter, proposal, usage, ctx, cap_usd, shrink)
+                if sized is None:
+                    break
+                targets, legs, spent = sized
+                book = dict(usage.book)
+                book.update(targets)
+                extra = D(str(gap_rate)) * sum((abs(q) * quote.price for quote, q in legs), ZERO) if gap_rate and len(legs) == 1 else ZERO
+                gap_usd = usage.gap_usd() + extra    # upper bound: the new leg is charged on top of the engine's worse side
+                why = exit_check(book, state.equity - usage.spent - spent, gap_usd, state)
+                why = "stressed_exit:" + why if why else ""
+                if not why and ctx.dd_cap is not None and adapter.sleeve not in DD_BUDGET["exempt_sleeves"]:
+                    counted = usage.total - sum((usage.sleeve.get(name, ZERO) for name in DD_BUDGET["exempt_sleeves"]), ZERO)
+                    counted += sum((abs(q) * quote.price for quote, q in legs), ZERO)
+                    if counted > dd_limit_usd(state.equity - usage.spent - spent, state, ctx.budget["total"]):
+                        why = "dd_budget"               # over the ceiling once its own cost is paid
+                if not why:
+                    break
+                sized, reason, shrink = None, why, shrink / 2
+            if sized is None:
+                log.append((adapter.name, proposal.underlying + ":" + reason))
+                continue
+            targets, legs, spent = sized
+            e_post = state.equity - usage.spent - spent
+            if not keeps_margin(e_post, state.peak) or drawdown_reached(e_post, state.peak, adapter.cfg["pause_new_dd_bp"]):
+                log.append((adapter.name, proposal.underlying + ":cost_would_reach_pause_level"))
+                continue
+            usage.spent += spent
+            usage.add(adapter.sleeve, adapter.name, legs, gap_rate if len(legs) == 1 else None)
+            usage.book.update(targets)              # the book holds resulting quantities, not the change
+            adds.update(targets)
+            if not topup:
+                room -= 1
+            log.append((adapter.name, proposal.underlying + (":add" if topup else ":open") + ("" if shrink == 1 else "_shrunk")))
+    return adds
+
+
+# =======================================================================================
+# V2-E. Decision and the last gate
+# =======================================================================================
+def plan(state, config=None, log=None, budget=None) -> Decision:
+    """Pure and deterministic. Existing risk first, new positions last."""
+    config = ENGINE_CONFIG if config is None else config
+    log = [] if log is None else log
+    held = state.held()
+    tier = ladder_tier(state.equity, state.peak)
+    if state.peak is not None and breached(state.equity, state.peak):
+        tier = 4
+    unknown = any(not leg.ok for leg in state.legs)
+    if state.flagged or unknown:
+        # Some holding has no usable price, or the platform demands a reduction: only an explicit
+        # reduce_only may go out, pairs shrink together, and nothing is opened.
+        if not held:
+            raise NoSafeDecision("reduce_only_required_with_empty_book")
+        share = (DEGRADED_CUT, DEGRADED_CUT, ORANGE_CUT, ONE, ONE)[tier]
+        cuts = {name: (ONE if not unknown and _is_lone(legs) else share) for name, legs in _groups(state).items()}
+        made = build_cuts(state, cuts, unknown)
+        if made is None:
+            raise NoSafeDecision("no_legal_reduction")
+        return Decision(made[0], reduce_only=True)
+    ctx = Ctx(state, config, tier, budget)
+    adapters = make_adapters(config)
+    groups = held_groups(state)
+    classify(groups, adapters, ctx)
+    ctx.groups = groups
+    notes = {}
+    cuts = requested_cuts(state, groups, adapters, ctx, notes)
+    log.extend(("cut", name + ":" + why) for name, why in sorted(notes.items()))
+    cut_targets, cut_cost = {}, ZERO
+    if cuts:
+        made = build_cuts(state, cuts, False)
+        if made is None:
+            if ctx.dd_cap is not None and not dd_fits(state, groups, {}, ZERO, ctx):
+                log.append(("dd_budget", "over:no_affordable_exit"))
+            return Decision(held)          # no exit is affordable this hour: keep the exact book
+        cut_targets, cut_cost = made
+    if ctx.dd_cap is not None:
+        # The slice that really goes out may be smaller than the one asked for: judged again on it.
+        if not dd_fits(state, groups, cut_targets, cut_cost, ctx):
+            ctx.dd_state = "over"
+        if ctx.dd_state != "within":
+            log.append(("dd_budget", ctx.dd_state))
+    ladder_cut = any(why in ("lock", "red", "red_cap", "orange", "platform_gross", "total_cap_drift") for why in notes.values())
+    ladder_cut = ladder_cut or ctx.dd_state in ("cut", "over")      # v2.4: nor on a call that meets the drawdown ceiling
+    adds = {} if tier >= 2 or ladder_cut else plan_entries(state, adapters, groups, cut_targets, cut_cost, ctx, log)
+    if not adds:
+        return Decision(cut_targets, reduce_only=True) if cut_targets else Decision(held)
+    book = dict(held)
+    book.update(cut_targets)
+    book.update(adds)
+    return Decision({k: v for k, v in book.items() if v}, changed=set(cut_targets) | set(adds))
+
+
+def change_cost(state, targets: dict, full_book: bool):
+    """Exact cost of moving from the held book to this decision. Adds need every cost field;
+    reductions without an impact coefficient are charged at the documented maximum."""
+    held, total = state.held(), ZERO
+    keys = (set(held) | set(targets)) if full_book else set(targets)
+    for key in sorted(keys):
+        old, new = held.get(key, ZERO), targets.get(key, ZERO)
+        if new == old:
+            continue
+        fallback = None if _is_add(old, new) else K_MAX
+        total += cost(new - old, state.quotes.get(key), k_fallback=fallback).adverse_cost
+    return total
+
+
+def finalize(decision: Decision, state) -> bytes:
+    """The last gate, shared by every path: legal for its mode, exact cost paid, account not
+    carried across the line by that cost, and never more gross than the platform allows."""
+    if state.flagged and (not decision.reduce_only or decision.require_hedge):
+        raise NoSafeDecision("reduce_only_required")
+    held = state.held()
+    if decision.reduce_only:
+        check_reduce_only(state.legs, decision.targets, state.quotes, with_hedge=decision.require_hedge)
+    else:
+        check_default(state.legs, decision.targets, decision.changed, allow_adds=True)
+    changed = decision.reduce_only or decision.targets != held
+    if changed:
+        try:
+            spent = change_cost(state, decision.targets, full_book=not decision.reduce_only)
+        except CostError as err:
+            raise NoSafeDecision("change_cost_unknown:" + err.reason) from None
+        e_post = state.equity - spent
+        if state.peak is not None and not breached(state.equity, state.peak) and (e_post <= 0 or breached(e_post, state.peak)):
+            raise NoSafeDecision("cost_crosses_line")
+        adding = any(_is_add(held.get(k, ZERO), q) for k, q in decision.targets.items())
+        if adding:
+            if state.peak is None or state.flagged:
+                raise NoSafeDecision("add_without_risk_inputs")
+            gross = exposure(decision.targets, state.quotes).gross
+            if gross > GROSS_BUFFER * e_post:
+                raise NoSafeDecision("gross_above_post_cost_equity")
+    return encode_targets(decision)
+
+
+def model_request_payload(state):
+    """First-round model request, or None. Off by default; never sent when a reduction is
+    demanded, when a choice has already come back, or when the payload would break the contract."""
+    if not MODEL_HOOK_ENABLED or state.flagged or state.model_response is not None:
+        return None
+    prompt = "Risk regime for the next hour. Answer risk_on to allow new alpha positions, risk_off to hold only."
+    body = {"model_request": {"model": "default", "prompt": prompt, "choices": list(MODEL_CHOICES)}}
+    payload = (json.dumps(body, allow_nan=False) + "\n").encode("utf-8")
+    ok = (len(payload) <= MAX_MODEL_REQUEST_BYTES and 0 < len(prompt.encode("utf-8")) <= 2048
+          and 2 <= len(set(MODEL_CHOICES)) == len(MODEL_CHOICES) <= 8
+          and all(re.fullmatch(r"[a-z][a-z0-9_]{0,31}", c) for c in MODEL_CHOICES))
+    return payload if ok else None
+
+
+def effective_config(state, config=None) -> dict:
+    """Second round of the model hook: anything but an explicit risk_on switches alpha entries off."""
+    config = ENGINE_CONFIG if config is None else config
+    if not MODEL_HOOK_ENABLED or state.model_response is None:
+        return config
+    choice = state.model_response.get("choice") if isinstance(state.model_response, dict) else None
+    if choice == "risk_on":
+        return config
+    return {name: (dict(cfg, enabled=False) if cfg["sleeve"] == "alpha" else cfg) for name, cfg in config.items()}
+
+
+def run(text: str, config=None, budget=None) -> bytes:
     with _context():
         state = parse_snapshot(strict_loads(text))
-        return validate_and_encode(plan(state, PRODUCTION_EVIDENCE), state, allow_adds=False)
+        request = model_request_payload(state)
+        if request is not None:
+            return request
+        return finalize(plan(state, effective_config(state, config), None, budget), state)
 
 
-def decide(snapshot: dict) -> dict:
-    """Starter-compatible entry: parsed snapshot in, JSON-ready decision out."""
+def decide(snapshot: dict, config=None, budget=None) -> dict:
     with _context():
         state = parse_snapshot(snapshot)
-        payload = validate_and_encode(plan(state, PRODUCTION_EVIDENCE), state, allow_adds=False)
+        payload = finalize(plan(state, effective_config(state, config), None, budget), state)
     return json.loads(payload.decode("utf-8"))
 
 
