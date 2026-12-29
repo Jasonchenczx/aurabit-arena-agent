@@ -1,4 +1,4 @@
-"""Tests for the promoted paper.py (v2.4 barbell core). Synthetic fixtures only: no network, no
+﻿"""Tests for the promoted paper.py (v2.5-Pure: ROOF_NV_14d 20%, X1A/X5 OFF, DD_BUDGET, SEED). Synthetic fixtures only: no network, no
 market files, no secrets.
 
     python -IB -m unittest discover -s tests -v
@@ -35,10 +35,14 @@ import paper as v2  # noqa: E402
 PROMOTED_ENGINE_CONFIG = copy.deepcopy(v2.ENGINE_CONFIG)
 PROMOTED_DD_BUDGET = copy.deepcopy(v2.DD_BUDGET)
 BASELINE_ENGINE_CONFIG = copy.deepcopy(v2.ENGINE_CONFIG)
+BASELINE_ENGINE_CONFIG["X1A"]["enabled"] = True
 BASELINE_ENGINE_CONFIG["X2"]["enabled"] = True
 BASELINE_ENGINE_CONFIG["X5"]["enabled"] = False
 BASELINE_ENGINE_CONFIG["X5"]["budget"] = 0.35
 BASELINE_ENGINE_CONFIG["ROOF"]["enabled"] = False
+BASELINE_ENGINE_CONFIG["ROOF"]["budget"] = 0.15
+BASELINE_ENGINE_CONFIG["ROOF"]["name_cap"] = 0.02
+BASELINE_ENGINE_CONFIG["ROOF"]["neutralize_nv"] = False
 BASELINE_ENGINE_CONFIG["SEED"]["enabled"] = False
 BASELINE_DD_BUDGET = dict(v2.DD_BUDGET, enabled=False)
 
@@ -880,7 +884,15 @@ class T8Decimals(Core):
         st = self.state(snapshot)
         self.assertEqual(st.equity, D(self.RAW["equity"]))                       # exact, digit for digit
         self.assertEqual(st.peak, D(10000000))
-        rc, out, err = cli(snapshot)
+        src_x5 = SHELL.read_text(encoding="utf-8").replace(
+            '"ROOF": dict(enabled=True,', '"ROOF": dict(enabled=False,'
+        ).replace(
+            '"SEED": dict(enabled=True,', '"SEED": dict(enabled=False,'
+        ).replace(
+            '"X5": dict(enabled=False, sleeve="alpha", budget=0.10,', '"X5": dict(enabled=True, sleeve="alpha", budget=0.10,'
+        )
+        done = run_source(src_x5, json.dumps(snapshot).encode())
+        rc, out, err = done.returncode, done.stdout, done.stderr
         self.assertEqual((rc, err), (0, b""))
         rows = json.loads(out)["targets"]
         self.assertEqual(len(rows), 20)
@@ -1528,7 +1540,15 @@ class T12LiveHardening(Core):
         self.assertEqual(self.book_of(json.loads(out)), {f"{BN}:C1USDT": "2352", f"{HL}:C1": "-2352"})
         pool = snap((), real_pool()[1])                                           # and a decision is sized from it: 20 legs, six decimals
         pool["account"].update(LIVE_ACCOUNT)
-        rc, out, err = cli(pool)
+        src_x5 = SHELL.read_text(encoding="utf-8").replace(
+            '"ROOF": dict(enabled=True,', '"ROOF": dict(enabled=False,'
+        ).replace(
+            '"SEED": dict(enabled=True,', '"SEED": dict(enabled=False,'
+        ).replace(
+            '"X5": dict(enabled=False, sleeve="alpha", budget=0.10,', '"X5": dict(enabled=True, sleeve="alpha", budget=0.10,'
+        )
+        done = run_source(src_x5, json.dumps(pool).encode())
+        rc, out, err = done.returncode, done.stdout, done.stderr
         rows = json.loads(out)["targets"]
         self.assertEqual((rc, err, len(rows)), (0, b"", 20))
         self.assertTrue(all(len(row["quantity"].partition(".")[2]) <= 6 for row in rows))
@@ -2080,7 +2100,7 @@ class T13VolRatio(Core):
         source = SHELL.read_text(encoding="utf-8").replace('"ROOF": dict(enabled=True,', '"ROOF": dict(enabled=False,').replace(
             '"SEED": dict(enabled=True,', '"SEED": dict(enabled=False,').replace(
             'DD_BUDGET = dict(enabled=True,', 'DD_BUDGET = dict(enabled=False,').replace(
-            '"X5": dict(enabled=True, sleeve="alpha", budget=0.10,', '"X5": dict(enabled=True, sleeve="alpha", budget=0.35,')
+            '"X5": dict(enabled=False, sleeve="alpha", budget=0.10,', '"X5": dict(enabled=True, sleeve="alpha", budget=0.35,')
         self.assertGreater(len(source), 100000)                                                  # far past what Windows takes on a command line
         done = run_source(source, payload)
         self.assertEqual((done.returncode, done.stderr), (0, b""))
@@ -3327,13 +3347,16 @@ class T18PrecisionAndBase(Core):
 
 
 class T19PromotedDefaults(unittest.TestCase):
-    """Verify the unmodified promoted paper.py switchboard via real -IB subprocesses."""
+    """Verify the unmodified promoted v2.5-Pure paper.py switchboard via real -IB subprocesses."""
 
-    def test_shipped_switchboard_matches_opt_b2(self):
+    def test_shipped_switchboard_matches_v25_pure(self):
         on = {name for name, cfg in PROMOTED_ENGINE_CONFIG.items() if cfg["enabled"]}
-        self.assertEqual(on, {"SEED", "X1A", "X5", "ROOF"})
-        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["budget"], 0.15)
-        self.assertEqual(PROMOTED_ENGINE_CONFIG["X5"]["budget"], 0.10)
+        self.assertEqual(on, {"SEED", "ROOF"})
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["budget"], 0.20)
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["name_cap"], 0.025)
+        self.assertTrue(PROMOTED_ENGINE_CONFIG["ROOF"]["neutralize_nv"])
+        self.assertFalse(PROMOTED_ENGINE_CONFIG["X1A"]["enabled"])
+        self.assertFalse(PROMOTED_ENGINE_CONFIG["X5"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X2"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X3"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X3_REV"]["enabled"])
@@ -3341,6 +3364,8 @@ class T19PromotedDefaults(unittest.TestCase):
         self.assertTrue(PROMOTED_DD_BUDGET["enabled"])
         self.assertTrue(PROMOTED_DD_BUDGET["respect_step_cap"])
         self.assertEqual(PROMOTED_DD_BUDGET["stress"], 0.095)
+        self.assertEqual(v2.ROOF_RISK_TABLE_ASOF, "2026-12-26")
+        self.assertEqual(len(v2.ROOF_RISK_TABLE), 244)
 
     def test_official_input_and_empty_quiet_seed_subprocess(self):
         official_bytes = (ROOT / "input.json").read_bytes()
@@ -3352,22 +3377,54 @@ class T19PromotedDefaults(unittest.TestCase):
         tgts = json.loads(out)["targets"]
         self.assertEqual(tgts, [{"instrument": f"{BN}:BTCUSDT", "quantity": "0.00025"}])
 
-    def test_x5_fallback_when_volume_end_ms_missing(self):
-        # Simulate hosted snapshot omitting volume_end_ms: ROOF stays flat, X5 still opens 10L/10S inside 10%
-        quotes = []
+    def test_missing_volume_end_ms_falls_back_to_seed_only(self):
+        # If hosted snapshots omit volume_end_ms, ROOF stays flat and $20 BTC SEED still qualifies.
+        quotes = [perp(f"{BN}:BTCUSDT", "u:btc", "80000", k="1")]
         for i in range(1, 41):
             bn_v = 1_000_000_000 - 10_000_000 * i
-            hl_v = bn_v * i // 20
             quotes.append(perp(f"{BN}:ZV{i:02d}USDT", f"u:zv{i:02d}", "10", vol=str(bn_v)))
-            quotes.append(perp(f"{HL}:ZV{i:02d}", f"u:zv{i:02d}", "10", vol=str(hl_v)))
         rc, out, err = cli(json.dumps(snap((), quotes)).encode())
         self.assertEqual((rc, err), (0, b""))
         tgts = json.loads(out)["targets"]
-        longs = [t for t in tgts if D(t["quantity"]) > 0]
-        shorts = [t for t in tgts if D(t["quantity"]) < 0]
-        gross = sum(abs(D(t["quantity"])) * D(10) for t in tgts)
-        self.assertEqual((len(longs), len(shorts)), (10, 10))
-        self.assertLessEqual(gross, D("0.10") * E0)
+        self.assertEqual(tgts, [{"instrument": f"{BN}:BTCUSDT", "quantity": "0.00025"}])
+
+
+class T20RoofNV(unittest.TestCase):
+    """Pure-stdlib verification of Decimal 3x3 OLS neutralization for ROOF_NV_14d."""
+
+    def test_residuals_orthogonal_to_intercept_vol_and_beta(self):
+        syms = sorted(v2.ROOF_RISK_TABLE.keys())
+        rng = random.Random(20261229)
+        rows = {}
+        for s in syms:
+            rows[f"{BN}:{s}"] = (D("10"), D("50000000"), D("20"), D(f"{rng.gauss(0.0, 1.0):.10f}"))
+        rows[f"{BN}:UNMAPPED1USDT"] = (D("10"), D("50000000"), D("20"), D("0.5"))
+        out = v2._roof_neutralize_nv(rows, v2.ROOF_RISK_TABLE)
+        self.assertEqual(set(out.keys()), set(rows.keys()))
+        n = D(len(syms))
+        x1s = [D(v2.ROOF_RISK_TABLE[s][0]) for s in syms]
+        x2s = [D(v2.ROOF_RISK_TABLE[s][1]) for s in syms]
+        m1, m2 = sum(x1s) / n, sum(x2s) / n
+        s1 = (sum((x - m1) ** 2 for x in x1s) / n).sqrt()
+        s2 = (sum((x - m2) ** 2 for x in x2s) / n).sqrt()
+        resids = [out[f"{BN}:{s}"][3] for s in syms]
+        self.assertLess(abs(sum(resids)), D("1e-10"))
+        self.assertLess(abs(sum(r * ((x - m1) / s1) for r, x in zip(resids, x1s))), D("1e-10"))
+        self.assertLess(abs(sum(r * ((x - m2) / s2) for r, x in zip(resids, x2s))), D("1e-10"))
+        # Unmapped coin uses y - b0 (with mean(y))
+        mean_y = sum(rows[f"{BN}:{s}"][3] for s in syms) / n
+        self.assertLess(abs(out[f"{BN}:UNMAPPED1USDT"][3] - (D("0.5") - mean_y)), D("1e-10"))
+
+    def test_degenerate_inputs_never_raise(self):
+        syms = sorted(v2.ROOF_RISK_TABLE.keys())
+        tiny = {f"{BN}:{s}": (D("10"), D("50000000"), D("20"), D(i)) for i, s in enumerate(syms[:10])}
+        self.assertIs(v2._roof_neutralize_nv(tiny, v2.ROOF_RISK_TABLE), tiny)
+        const_tbl = {s: ("-3.0000", "1.0000") for s in syms[:25]}
+        rows = {f"{BN}:{s}": (D("10"), D("50000000"), D("20"), D(i)) for i, s in enumerate(syms[:25])}
+        out = v2._roof_neutralize_nv(rows, const_tbl)
+        mean_y = sum(D(i) for i in range(25)) / D(25)
+        for i, s in enumerate(syms[:25]):
+            self.assertLess(abs(out[f"{BN}:{s}"][3] - (D(i) - mean_y)), D("1e-10"))
 
 
 if __name__ == "__main__":

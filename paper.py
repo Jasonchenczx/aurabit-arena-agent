@@ -140,7 +140,7 @@ ENGINE_CONFIG = {
     #   per_pair_cap  both legs of one pair together, share of equity (8% = $400k a leg at $10M)
     #   step_imp_bp   impact one hourly step may cause on the thinner leg, building or leaving
     #   tot_imp_bp    impact a whole leg may represent at today's k (binds only on thin names)
-    "X1A": dict(enabled=True, sleeve="alpha", budget=0.15, budget_max=0.25, pause_new_dd_bp=ORANGE_BP,
+    "X1A": dict(enabled=False, sleeve="alpha", budget=0.15, budget_max=0.25, pause_new_dd_bp=ORANGE_BP,
                 loss_budget=0.003, engine_stop=0.006, max_new=3,
                 open_bp_h=1.0, hold_bp_h=0.3, horizon_h=24.0, stop_frac=0.075, unknown_benefit_h=8.0,
                 per_pair_cap=0.08, step_imp_bp=12.0, tot_imp_bp=50.0, hold_frac=0.90, min_step_usd=10000.0,
@@ -156,7 +156,7 @@ ENGINE_CONFIG = {
     # X5: long the 10 names Hyperliquid trades most relative to Binance, short the 10 it trades least.
     #   shrink        size limit falls with funding and basis magnitude, as in X2 (False: equal weight)
     #   min_leg_usd   a new leg smaller than this is not opened
-    "X5": dict(enabled=True, sleeve="alpha", budget=0.10, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+    "X5": dict(enabled=False, sleeve="alpha", budget=0.10, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
                loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
                phase=0, shrink=True, min_leg_usd=10000.0, min_volume_usd=0.0,
                exclude_diff_bp_h=1.0, basis_max_bp=500.0, cold_start=True, allow_thin=True),
@@ -172,10 +172,10 @@ ENGINE_CONFIG = {
     # ROOF: u = ln((USDC spot volume / USDT spot volume) / center); score = min(u, -right_slope * u).
     #   Long the 10 highest scores, short the 10 lowest, on the USDT perpetual, equal weight, once a day.
     #   max_volume_age_h  all three volumes must carry one volume_end_ms no older than this
-    "ROOF": dict(enabled=True, sleeve="alpha", budget=0.15, name_cap=0.02, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+    "ROOF": dict(enabled=True, sleeve="alpha", budget=0.20, name_cap=0.025, own_limits=True, pause_new_dd_bp=YELLOW_BP,
                  loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
                  phase=2, period_h=24, min_leg_usd=10000.0, center=0.10, right_slope=0.25, max_volume_age_h=26,
-                 exclude_diff_bp_h=1.0, cold_start=True, allow_thin=True),
+                 exclude_diff_bp_h=1.0, cold_start=True, allow_thin=True, neutralize_nv=True),
     # SEED: one tiny long so that an account with nothing else on still accrues invested time.
     "SEED": dict(enabled=True, sleeve="anchor", budget=0.0001, name_cap=0.0001, pause_new_dd_bp=LOCK_BP,
                  loss_budget=1.0, engine_stop=1.0, max_impact_bp=1.0, max_new=1,
@@ -2100,6 +2100,126 @@ class X5VolRatio(X2CrossSection):
 
 
 
+ROOF_RISK_TABLE_ASOF = '2026-12-26'
+ROOF_RISK_TABLE = {
+    '0GUSDT': ('-3.1591', '1.0520'), '1000CHEEMSUSDT': ('-3.3247', '0.9731'), '1000SATSUSDT': ('-3.7047', '0.6829'), '1INCHUSDT': ('-3.6588', '0.6879'), '1MBABYDOGEUSDT': ('-3.5811', '0.7559'), '2ZUSDT': ('-3.5954', '0.4228'),
+    'AAVEUSDT': ('-3.6237', '0.5593'), 'ACEUSDT': ('-3.7365', '0.7005'), 'ACHUSDT': ('-3.4818', '0.6828'), 'ACTUSDT': ('-2.4230', '0.8261'), 'ADAUSDT': ('-3.5096', '0.7514'), 'AEROUSDT': ('-3.0125', '1.2112'),
+    'AIGENSYNUSDT': ('-3.7756', '0.4583'), 'AIXBTUSDT': ('-3.4440', '0.5238'), 'ALGOUSDT': ('-2.9156', '0.9830'), 'ALLOUSDT': ('-3.0959', '0.0874'), 'ALTUSDT': ('-3.6947', '0.6084'), 'ANIMEUSDT': ('-3.6653', '0.6616'),
+    'APEUSDT': ('-3.3420', '0.7700'), 'API3USDT': ('-3.5438', '0.6870'), 'APTUSDT': ('-3.4145', '0.6968'), 'ARBUSDT': ('-3.5255', '0.6162'), 'ARKMUSDT': ('-3.3582', '0.9605'), 'ARUSDT': ('-3.2266', '0.9780'),
+    'ASTERUSDT': ('-3.8177', '0.4238'), 'ATOMUSDT': ('-3.4982', '0.8767'), 'ATUSDT': ('-1.6767', '1.1611'), 'AVAXUSDT': ('-3.6894', '0.5389'), 'AVNTUSDT': ('-3.2950', '0.7815'), 'AXSUSDT': ('-3.5801', '0.7165'),
+    'BABYUSDT': ('-2.9579', '1.3441'), 'BANANAS31USDT': ('-3.4025', '0.4658'), 'BANANAUSDT': ('-3.5334', '0.7451'), 'BANKUSDT': ('-2.4177', '1.4757'), 'BARDUSDT': ('-2.5866', '1.2035'), 'BBUSDT': ('-3.1600', '0.4828'),
+    'BCHUSDT': ('-3.8316', '0.6421'), 'BEAMXUSDT': ('-3.6762', '0.0969'), 'BERAUSDT': ('-3.4034', '0.9504'), 'BIGTIMEUSDT': ('-3.4613', '0.1273'), 'BIOUSDT': ('-3.0002', '1.0381'), 'BLURUSDT': ('-3.4052', '0.9120'),
+    'BMTUSDT': ('-2.9328', '1.3940'), 'BNBUSDT': ('-3.9304', '0.6421'), 'BOMEUSDT': ('-3.4553', '0.6433'), 'BROCCOLI714USDT': ('-3.0608', '1.3150'), 'BTCUSDT': ('-3.5172', '1.0000'), 'CAKEUSDT': ('-4.0251', '0.5409'),
+    'CATIUSDT': ('-2.4006', '1.8995'), 'CELOUSDT': ('-3.2562', '0.8249'), 'CETUSUSDT': ('-3.5963', '0.7474'), 'CFGUSDT': ('-2.6639', '-0.2214'), 'CFXUSDT': ('-3.0653', '-0.0072'), 'CGPTUSDT': ('-3.4353', '0.6624'),
+    'CHIPUSDT': ('-2.9475', '1.3480'), 'CHZUSDT': ('-3.7256', '0.4696'), 'CKBUSDT': ('-3.1109', '0.5948'), 'COMPUSDT': ('-3.6983', '0.5889'), 'COTIUSDT': ('-3.2782', '0.9881'), 'COWUSDT': ('-3.2466', '0.9601'),
+    'CRVUSDT': ('-3.3395', '0.8217'), 'CUSDT': ('-3.1248', '0.0809'), 'CVXUSDT': ('-3.3967', '0.8640'), 'DASHUSDT': ('-3.3222', '1.1214'), 'DOGEUSDT': ('-3.3467', '1.0510'), 'DOGSUSDT': ('-3.3941', '0.6950'),
+    'DOTUSDT': ('-3.5181', '0.5599'), 'DYDXUSDT': ('-3.5701', '0.7961'), 'DYMUSDT': ('-2.9292', '0.5185'), 'EDENUSDT': ('-1.4209', '1.9366'), 'EGLDUSDT': ('-2.3669', '0.9831'), 'EIGENUSDT': ('-2.9285', '0.6958'),
+    'ENAUSDT': ('-2.9680', '0.7319'), 'ENSOUSDT': ('-3.6188', '0.3833'), 'ENSUSDT': ('-3.5163', '0.6797'), 'ERAUSDT': ('-3.6069', '0.1688'), 'ESPUSDT': ('-3.2453', '0.9449'), 'ETCUSDT': ('-3.2801', '0.8927'),
+    'ETHFIUSDT': ('-3.3523', '0.5106'), 'ETHUSDT': ('-3.4391', '0.8723'), 'EULUSDT': ('-3.1167', '0.8934'), 'FETUSDT': ('-3.0536', '0.8604'), 'FFUSDT': ('-2.5771', '0.6444'), 'FILUSDT': ('-3.1770', '0.5561'),
+    'FLUXUSDT': ('-3.5893', '0.7830'), 'FOGOUSDT': ('-3.2631', '0.3918'), 'FORMUSDT': ('-2.7935', '1.0838'), 'GALAUSDT': ('-2.5565', '0.5885'), 'GASUSDT': ('-3.6254', '0.5587'), 'GENIUSUSDT': ('-2.6876', '0.8124'),
+    'GIGGLEUSDT': ('-3.0434', '0.9811'), 'GMTUSDT': ('-3.7909', '0.5193'), 'GMXUSDT': ('-3.4195', '0.7373'), 'GPSUSDT': ('-3.2003', '0.8619'), 'GRAMUSDT': ('-3.4503', '0.8066'), 'GRTUSDT': ('-3.6057', '0.6444'),
+    'GUNUSDT': ('-3.5313', '0.5977'), 'HAEDALUSDT': ('-3.3669', '0.6918'), 'HBARUSDT': ('-3.5193', '0.8157'), 'HEMIUSDT': ('-3.1858', '0.9886'), 'HMSTRUSDT': ('-3.5823', '0.7633'), 'HOLOUSDT': ('-3.7034', '0.5909'),
+    'HOMEUSDT': ('-1.2209', '-1.8275'), 'HYPERUSDT': ('-3.7567', '0.5707'), 'HYPEUSDT': ('-3.6642', '0.4669'), 'ICPUSDT': ('-3.2653', '0.8601'), 'IMXUSDT': ('-3.3191', '0.2773'), 'INJUSDT': ('-3.5614', '0.6646'),
+    'IOTAUSDT': ('-3.5199', '0.5981'), 'IOUSDT': ('-3.4185', '0.8006'), 'JTOUSDT': ('-3.1081', '0.9421'), 'JUPUSDT': ('-3.3063', '1.1037'), 'KAIAUSDT': ('-3.3575', '0.1367'), 'KAITOUSDT': ('-3.3628', '0.8888'),
+    'KATUSDT': ('-2.6983', '-0.8676'), 'KERNELUSDT': ('-3.5525', '0.2346'), 'KITEUSDT': ('-3.0054', '1.0515'), 'KMNOUSDT': ('-3.4371', '0.2402'), 'LAYERUSDT': ('-3.5478', '0.7748'), 'LDOUSDT': ('-3.1618', '0.6085'),
+    'LINEAUSDT': ('-3.3537', '0.6862'), 'LINKUSDT': ('-3.5432', '0.6441'), 'LISTAUSDT': ('-2.3405', '0.1685'), 'LTCUSDT': ('-3.8900', '0.3725'), 'MANTAUSDT': ('-3.4029', '0.3609'), 'MANTRAUSDT': ('-2.8229', '0.0951'),
+    'MARSCOINUSDT': ('-2.7840', '1.2968'), 'MEGAUSDT': ('-3.6294', '0.1117'), 'MEMEUSDT': ('-2.7793', '0.8143'), 'METUSDT': ('-3.0404', '1.0788'), 'MEUSDT': ('-3.3525', '0.3603'), 'MINAUSDT': ('-3.2778', '1.1324'),
+    'MIRAUSDT': ('-2.2496', '0.7487'), 'MMTUSDT': ('-2.3692', '1.4830'), 'MONUSDT': ('-2.7016', '0.9010'), 'MORPHOUSDT': ('-3.0650', '0.4545'), 'MOVEUSDT': ('-2.6184', '-0.0133'), 'MUBARAKUSDT': ('-3.3364', '0.7214'),
+    'NEARUSDT': ('-3.2954', '0.8418'), 'NEIROUSDT': ('-3.4697', '0.8206'), 'NEOUSDT': ('-3.4725', '0.8294'), 'NEWTUSDT': ('-3.7296', '0.4033'), 'NIGHTUSDT': ('-2.9325', '0.7685'), 'NILUSDT': ('-3.3862', '0.9913'),
+    'NOMUSDT': ('-3.0661', '1.0754'), 'NOTUSDT': ('-2.3728', '0.3951'), 'NXPCUSDT': ('-3.8058', '0.3920'), 'ONDOUSDT': ('-2.5801', '1.5281'), 'ONTUSDT': ('-3.5709', '0.5283'), 'OPENUSDT': ('-3.0985', '0.6556'),
+    'OPGUSDT': ('-2.8839', '0.3120'), 'OPNUSDT': ('-3.5764', '0.6310'), 'OPUSDT': ('-3.2847', '0.7187'), 'ORCAUSDT': ('-3.3751', '0.5684'), 'ORDIUSDT': ('-3.2688', '0.8653'), 'PARTIUSDT': ('-3.1265', '0.2035'),
+    'PENDLEUSDT': ('-3.1723', '1.1010'), 'PENGUUSDT': ('-3.3963', '0.7349'), 'PEOPLEUSDT': ('-3.5998', '0.6733'), 'PIXELUSDT': ('-3.4429', '0.9035'), 'PLUMEUSDT': ('-3.0587', '0.8868'), 'POLUSDT': ('-3.7754', '0.6089'),
+    'POLYXUSDT': ('-3.7629', '0.4884'), 'PREDICTUSDT': ('-3.1781', '0.4312'), 'PROVEUSDT': ('-3.1903', '0.5005'), 'PUMPUSDT': ('-2.9108', '1.0977'), 'PYTHUSDT': ('-3.3754', '0.7640'), 'RAREUSDT': ('-3.1237', '0.2518'),
+    'REDUSDT': ('-3.4769', '0.3373'), 'RENDERUSDT': ('-3.3704', '0.9016'), 'RESOLVUSDT': ('-2.2609', '-0.6983'), 'REUSDT': ('-3.3276', '0.4279'), 'REZUSDT': ('-3.5368', '0.7347'), 'ROBOUSDT': ('-3.3113', '0.7066'),
+    'ROSEUSDT': ('-3.4856', '0.8760'), 'RSRUSDT': ('-3.5880', '0.6245'), 'RUNEUSDT': ('-3.4589', '0.9227'), 'SAGAUSDT': ('-3.2665', '0.3434'), 'SAHARAUSDT': ('-3.6216', '0.5187'), 'SANDUSDT': ('-3.4655', '0.7843'),
+    'SAPIENUSDT': ('-2.6440', '0.1453'), 'SEIUSDT': ('-3.5667', '0.7844'), 'SENTUSDT': ('-2.6101', '1.1240'), 'SHELLUSDT': ('-2.5506', '0.8010'), 'SIGNUSDT': ('-3.7222', '0.4996'), 'SKYUSDT': ('-3.0582', '0.5275'),
+    'SNXUSDT': ('-3.8342', '0.3871'), 'SOLUSDT': ('-3.6418', '0.8054'), 'SOLVUSDT': ('-3.1535', '0.5439'), 'SOMIUSDT': ('-2.8154', '0.8855'), 'SOPHUSDT': ('-3.7228', '0.5049'), 'SPKUSDT': ('-3.0037', '0.2363'),
+    'SSVUSDT': ('-3.2507', '0.8982'), 'STOUSDT': ('-3.1730', '1.0520'), 'STRKUSDT': ('-2.3055', '1.3974'), 'STXUSDT': ('-2.9876', '1.0917'), 'SUIUSDT': ('-3.3451', '0.9433'), 'SUPERUSDT': ('-3.0912', '0.8673'),
+    'SUSDT': ('-3.1679', '0.3699'), 'SUSHIUSDT': ('-3.6761', '0.7752'), 'SYNUSDT': ('-3.0712', '-0.0007'), 'SYRUPUSDT': ('-3.0952', '1.3180'), 'TAOUSDT': ('-3.3072', '0.4203'), 'THETAUSDT': ('-3.5277', '0.8310'),
+    'THEUSDT': ('-3.5411', '0.5106'), 'TIAUSDT': ('-3.2769', '0.8583'), 'TLMUSDT': ('-3.2187', '0.1836'), 'TNSRUSDT': ('-3.0829', '0.7830'), 'TOWNSUSDT': ('-2.6815', '1.1139'), 'TRBUSDT': ('-3.8497', '0.5967'),
+    'TREEUSDT': ('-3.6232', '0.2765'), 'TRUMPUSDT': ('-3.6533', '0.2444'), 'TRXUSDT': ('-4.8051', '0.1391'), 'TSTUSDT': ('-3.5028', '0.2564'), 'TURBOUSDT': ('-3.4909', '0.7903'), 'TUTUSDT': ('-3.1417', '0.8873'),
+    'TWTUSDT': ('-3.6041', '0.4035'), 'UMAUSDT': ('-3.6884', '0.6270'), 'UNIUSDT': ('-3.3720', '0.6779'), 'USUALUSDT': ('-3.2405', '-0.0727'), 'VETUSDT': ('-2.9965', '0.9901'), 'VIRTUALUSDT': ('-2.8577', '1.0374'),
+    'WALUSDT': ('-3.1426', '1.0245'), 'WCTUSDT': ('-3.4167', '0.8161'), 'WIFUSDT': ('-3.1203', '1.0396'), 'WLDUSDT': ('-2.7984', '1.1514'), 'WLFIUSDT': ('-3.1837', '0.9948'), 'WUSDT': ('-3.4428', '0.7885'),
+    'XAIUSDT': ('-3.5479', '0.7971'), 'XLMUSDT': ('-3.5462', '0.7939'), 'XPLUSDT': ('-3.0877', '1.1309'), 'XRPUSDT': ('-3.6065', '0.8015'), 'XTZUSDT': ('-3.4433', '0.8300'), 'XVGUSDT': ('-3.3223', '0.4702'),
+    'YBUSDT': ('-3.2407', '0.4776'), 'YGGUSDT': ('-3.6560', '0.5540'), 'ZAMAUSDT': ('-3.0673', '0.9961'), 'ZBTUSDT': ('-3.6729', '0.5398'), 'ZECUSDT': ('-2.3331', '2.8711'), 'ZENUSDT': ('-3.3895', '0.9737'),
+    'ZKCUSDT': ('-3.6032', '0.6186'), 'ZKPUSDT': ('-3.5265', '0.4980'), 'ZKUSDT': ('-3.6074', '0.5584'), 'ZROUSDT': ('-3.0350', '0.9603'),
+}
+
+
+def _solve_3x3_dec(A, b):
+    """Exact 3x3 linear solve in caller's Decimal localcontext using partial pivoting."""
+    M = [[A[r][c] for c in range(3)] + [b[r]] for r in range(3)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(M[r][col]))
+        if abs(M[piv][col]) == ZERO:
+            return None
+        M[col], M[piv] = M[piv], M[col]
+        pv = M[col][col]
+        for r in range(col + 1, 3):
+            fac = M[r][col] / pv
+            for c in range(col, 4):
+                M[r][c] -= fac * M[col][c]
+    x = [ZERO, ZERO, ZERO]
+    for r in range(2, -1, -1):
+        s = M[r][3]
+        for c in range(r + 1, 3):
+            s -= M[r][c] * x[c]
+        x[r] = s / M[r][r]
+    return x
+
+
+def _roof_neutralize_nv(rows: dict, risk_table: dict) -> dict:
+    """Cross-sectional OLS residualization of ROOF scores against (log_rvol14, btc_beta14).
+
+    Pure Decimal, zero external deps. Uses the full eligible pool (matching Wave-4/4B OOS audit).
+    Falls back cleanly if fewer than 15 keys match risk_table or the system is singular.
+    """
+    matched = []
+    for key in sorted(rows):
+        sym = _bn_symbol(key)
+        entry = risk_table.get(sym) if sym is not None else None
+        if entry is not None:
+            matched.append((key, rows[key][3], D(entry[0]), D(entry[1])))
+    n = len(matched)
+    if n < 15:
+        return rows
+    with localcontext(Context(prec=40)):
+        n_d = D(n)
+        m1 = sum((x[2] for x in matched), ZERO) / n_d
+        m2 = sum((x[3] for x in matched), ZERO) / n_d
+        v1 = sum(((x[2] - m1) ** 2 for x in matched), ZERO) / n_d
+        v2 = sum(((x[3] - m2) ** 2 for x in matched), ZERO) / n_d
+        s1 = v1.sqrt() if v1 > ZERO else ZERO
+        s2 = v2.sqrt() if v2 > ZERO else ZERO
+        eps = D('1e-12')
+        z_map = {}
+        A = [[ZERO, ZERO, ZERO], [ZERO, ZERO, ZERO], [ZERO, ZERO, ZERO]]
+        b = [ZERO, ZERO, ZERO]
+        for key, y, x1, x2 in matched:
+            z1 = (x1 - m1) / s1 if s1 > eps else ZERO
+            z2 = (x2 - m2) / s2 if s2 > eps else ZERO
+            z_map[key] = (z1, z2)
+            row_x = (ONE, z1, z2)
+            for r in range(3):
+                b[r] += row_x[r] * y
+                for c in range(3):
+                    A[r][c] += row_x[r] * row_x[c]
+        # Tiny ridge on standardized slopes for unconditional stability
+        A[1][1] += eps
+        A[2][2] += eps
+        beta = _solve_3x3_dec(A, b)
+        if beta is None:
+            return rows
+        b0, b1, b2 = beta
+        out = {}
+        for key in sorted(rows):
+            price, vol, k, y = rows[key]
+            zz = z_map.get(key)
+            resid = (y - (b0 + b1 * zz[0] + b2 * zz[1])) if zz is not None else (y - b0)
+            out[key] = (price, vol, k, resid)
+        return out
+
+
 class RoofCrossSection(X2CrossSection):
     """ROOF: where a coin's SPOT trades by quote currency. R = USDC spot volume over USDT
     spot volume on Binance; u = ln(R / center); score = min(u, -right_slope * u). The score peaks
@@ -2165,7 +2285,10 @@ class RoofCrossSection(X2CrossSection):
             rank = (key in held, perp_v[0])
             if best is None or rank > best[0]:
                 chosen[quote.underlying] = (rank, key, row, quote)
-        return ({key: row for _, key, row, _ in chosen.values()}, excluded, held,
+        out_rows = {key: row for _, key, row, _ in chosen.values()}
+        if cfg.get("neutralize_nv", False):
+            out_rows = _roof_neutralize_nv(out_rows, ROOF_RISK_TABLE)
+        return (out_rows, excluded, held,
                 {key: quote for _, key, _, quote in chosen.values()})
 
     def band(self, ctx):
