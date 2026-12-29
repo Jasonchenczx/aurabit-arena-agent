@@ -2268,12 +2268,18 @@ class RoofCrossSection(X2CrossSection):
                 continue
             symbol = _bn_symbol(key)
             if symbol is None or not symbol.endswith("USDT") or NON_CRYPTO_UNDERLYING.search(quote.underlying):
+                if key in held:
+                    excluded.add(quote.underlying)
                 continue
             if not cfg["allow_thin"] and is_thin(quote):
                 continue
             usdt, usdc = spots.get((quote.underlying, "USDT")), spots.get((quote.underlying, "USDC"))
-            if usdt is None or usdc is None or quote.k is None or quote.k <= 0:
+            if usdt is None or usdc is None:
+                if key in held:
+                    excluded.add(quote.underlying)  # legacy orphan from a retired engine (no dual-spot market)
                 continue                      # the score needs both spot markets
+            if quote.k is None or quote.k <= 0:
+                continue
             perp_v, usdt_v, usdc_v = self._volume(quote, state.now), self._volume(usdt, state.now), self._volume(usdc, state.now)
             if perp_v is None or usdt_v is None or usdc_v is None or not perp_v[1] == usdt_v[1] == usdc_v[1]:
                 continue                      # a missing, stale or unsynchronised sample: not ranked
@@ -2290,6 +2296,17 @@ class RoofCrossSection(X2CrossSection):
             out_rows = _roof_neutralize_nv(out_rows, ROOF_RISK_TABLE)
         return (out_rows, excluded, held,
                 {key: quote for _, key, _, quote in chosen.values()})
+
+    def _plan(self, ctx):
+        if self.name not in ctx._x2:
+            state, cfg = ctx.state, self.cfg
+            rows, excluded, held, partner = self.rows(ctx)
+            mine = {k: v for k, v in held.items() if state.quotes[k].underlying not in excluded}
+            hour = state.now // HOUR_MS
+            if cfg["cold_start"] and (not held or len(mine) > 20):
+                hour = cfg["phase"]           # empty or inherited oversized legacy book: rebalance immediately
+            ctx._x2[self.name] = (self.basket(rows, mine, state.equity, hour), excluded, held, partner)
+        return ctx._x2[self.name]
 
     def band(self, ctx):
         if "ROOF:band" not in ctx._x2:

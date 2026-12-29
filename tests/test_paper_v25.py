@@ -2851,8 +2851,8 @@ class T15Roof(Core):
         at_18 = ALL_OFF | {"ROOF": dict(config()["ROOF"], enabled=True, phase=18)}
         st, decision, wire, log = self.run_plan(snap(wrong, quotes), at_18)
         self.assertIn(("cut", "u:r05:roof_rank_exit"), log)
-        stray = [position_of(u.by_id[f"{BN}:P05USDT"], "-1000")]                              # ... and one it cannot rank stops it judging, as with X2
-        self.assertEqual(self.book_of(self.run_plan(snap(stray, quotes), ONLY_ROOF)[2]), {f"{BN}:P05USDT": "-1000"})
+        stray = [position_of(u.by_id[f"{BN}:P05USDT"], "-1000")]                              # v2.5.1: non-dual-spot orphan from a retired engine is closed cleanly
+        self.assertEqual(self.book_of(self.run_plan(snap(stray, quotes), ONLY_ROOF)[2]), {f"{BN}:P05USDT": "0"})
 
 
 # =======================================================================================
@@ -3425,6 +3425,33 @@ class T20RoofNV(unittest.TestCase):
         mean_y = sum(D(i) for i in range(25)) / D(25)
         for i, s in enumerate(syms[:25]):
             self.assertLess(abs(out[f"{BN}:{s}"][3] - (D(i) - mean_y)), D("1e-10"))
+
+    def test_hot_swap_closes_non_dual_spot_orphan_but_preserves_stale_dual_spot_roof(self):
+        # 1. Held leg with NO Binance USDC spot market -> closed cleanly (quantity "0")
+        # 2. Held real dual-spot leg whose volume_end_ms is stale -> NOT closed (protected)
+        quotes = roof_market(n=42)
+        end_fresh = quotes[0]["volume_end_ms"]
+        end_stale = NOW - 30 * v2.HOUR_MS
+        # Case A: orphan perp with no dual-spot market
+        orphan_q = perp(f"{BN}:ORPHUSDT", "u:orph", "10", vol="50000000", volume_end_ms=end_fresh)
+        rc, out, err = cli(json.dumps(snap([position_of(orphan_q, "-1000")], quotes + [orphan_q])).encode())
+        self.assertEqual((rc, err), (0, b""))
+        self.assertEqual({t["instrument"]: t["quantity"] for t in json.loads(out)["targets"]}, {f"{BN}:ORPHUSDT": "0"})
+
+        # Case B: held R01USDT HAS both spot quotes, but its volume_end_ms is 30h stale (>26h) -> preserved!
+        stale_quotes = []
+        r01_perp = None
+        for q in quotes:
+            qq = dict(q)
+            if qq["underlying"] == "u:r01":
+                qq["volume_end_ms"] = end_stale
+                if qq["instrument"] == f"{BN}:R01USDT":
+                    r01_perp = qq
+            stale_quotes.append(qq)
+        self.assertIsNotNone(r01_perp)
+        rc, out, err = cli(json.dumps(snap([position_of(r01_perp, "-1000")], stale_quotes)).encode())
+        self.assertEqual((rc, err), (0, b""))
+        self.assertEqual(json.loads(out)["targets"], [{"instrument": f"{BN}:R01USDT", "quantity": "-1000"}])
 
 
 if __name__ == "__main__":
