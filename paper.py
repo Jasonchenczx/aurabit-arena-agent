@@ -172,10 +172,10 @@ ENGINE_CONFIG = {
     # ROOF: u = ln((USDC spot volume / USDT spot volume) / center); score = min(u, -right_slope * u).
     #   Long the 10 highest scores, short the 10 lowest, on the USDT perpetual, equal weight, once a day.
     #   max_volume_age_h  all three volumes must carry one volume_end_ms no older than this
-    "ROOF": dict(enabled=True, sleeve="alpha", budget=0.20, name_cap=0.025, own_limits=True, pause_new_dd_bp=YELLOW_BP,
+    "ROOF": dict(enabled=True, sleeve="alpha", budget=0.15, name_cap=0.025, own_limits=True, pause_new_dd_bp=YELLOW_BP,
                  loss_budget=0.003, engine_stop=0.006, max_impact_bp=2.0, max_new=24,
                  phase=2, period_h=24, min_leg_usd=10000.0, center=0.10, right_slope=0.25, max_volume_age_h=26,
-                 exclude_diff_bp_h=1.0, cold_start=True, allow_thin=True, neutralize_nv=True),
+                 exclude_diff_bp_h=1.0, cold_start=True, allow_thin=True, neutralize_nv=False),
     # SEED: one tiny long so that an account with nothing else on still accrues invested time.
     "SEED": dict(enabled=True, sleeve="anchor", budget=0.0001, name_cap=0.0001, pause_new_dd_bp=LOCK_BP,
                  loss_budget=1.0, engine_stop=1.0, max_impact_bp=1.0, max_new=1,

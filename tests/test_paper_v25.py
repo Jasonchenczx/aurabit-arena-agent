@@ -3361,9 +3361,9 @@ class T19PromotedDefaults(unittest.TestCase):
     def test_shipped_switchboard_matches_v25_pure(self):
         on = {name for name, cfg in PROMOTED_ENGINE_CONFIG.items() if cfg["enabled"]}
         self.assertEqual(on, {"SEED", "ROOF"})
-        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["budget"], 0.20)
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["budget"], 0.15)
         self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["name_cap"], 0.025)
-        self.assertTrue(PROMOTED_ENGINE_CONFIG["ROOF"]["neutralize_nv"])
+        self.assertFalse(PROMOTED_ENGINE_CONFIG["ROOF"]["neutralize_nv"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X1A"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X5"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X2"]["enabled"])
