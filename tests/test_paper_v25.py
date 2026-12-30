@@ -2770,9 +2770,14 @@ class T15Roof(Core):
         longs = lambda wire: {k for k, q in self.book_of(wire).items() if D(q) > 0}
         r = lambda *numbers: {f"{BN}:R{i:02d}USDT" for i in numbers}
         self.assertEqual(longs(self.run_plan(snap((), quotes), ONLY_ROOF)[2]), r(*range(1, 11)))
-        # exactly 1.0 bp/h either way is out; 0.99 is in
+        # v2.5.2 F2: with X1A off, funding-diff dislocation does NOT exclude ROOF names
         diffs = {"x1a": {"u:r01": {"diff_bp_h": 1.0}, "u:r02": {"diff_bp_h": -1.0}, "u:r03": {"diff_bp_h": 0.99}, "u:r04": {"diff_bp_h": -0.99}}}
         st, decision, wire, log = self.run_plan(snap((), quotes, signals=diffs), ONLY_ROOF)
+        self.assertEqual(longs(wire), r(*range(1, 11)))
+        self.assertEqual(len(self.book_of(wire)), 20)
+        # with X1A enabled, exactly 1.0 bp/h either way is out; 0.99 is in
+        x1a_off_signals = ALL_OFF | {"ROOF": dict(config()["ROOF"], enabled=True), "X1A": config()["X1A"]}
+        st, decision, wire, log = self.run_plan(snap((), quotes, signals=diffs), x1a_off_signals)
         self.assertEqual(longs(wire), r(*range(3, 13)))
         self.assertEqual(len(self.book_of(wire)), 20)
         # a name X1A holds as a pair is out as well, whatever its funding
@@ -2851,8 +2856,12 @@ class T15Roof(Core):
         at_18 = ALL_OFF | {"ROOF": dict(config()["ROOF"], enabled=True, phase=18)}
         st, decision, wire, log = self.run_plan(snap(wrong, quotes), at_18)
         self.assertIn(("cut", "u:r05:roof_rank_exit"), log)
-        stray = [position_of(u.by_id[f"{BN}:P05USDT"], "-1000")]                              # v2.5.1: non-dual-spot orphan from a retired engine is closed cleanly
-        self.assertEqual(self.book_of(self.run_plan(snap(stray, quotes), ONLY_ROOF)[2]), {f"{BN}:P05USDT": "0"})
+        stray = [position_of(u.by_id[f"{BN}:P05USDT"], "-1000")]                              # v2.5.2 F1: off-phase 1-leg missing-spot is preserved
+        self.assertEqual(self.book_of(self.run_plan(snap(stray, quotes), ONLY_ROOF)[2]), {f"{BN}:P05USDT": "-1000"})
+        # on the judging hour (18:00), a non-dual-spot orphan IS closed (omitted in default mode) and the basket fills the slot
+        jbook = self.book_of(self.run_plan(snap(stray, quotes), at_18)[2])
+        self.assertNotIn(f"{BN}:P05USDT", jbook)
+        self.assertEqual(sum(1 for q in jbook.values() if D(q) != 0), 20)
 
 
 # =======================================================================================
@@ -3364,8 +3373,8 @@ class T19PromotedDefaults(unittest.TestCase):
         self.assertTrue(PROMOTED_DD_BUDGET["enabled"])
         self.assertTrue(PROMOTED_DD_BUDGET["respect_step_cap"])
         self.assertEqual(PROMOTED_DD_BUDGET["stress"], 0.095)
-        self.assertEqual(v2.ROOF_RISK_TABLE_ASOF, "2026-12-26")
-        self.assertEqual(len(v2.ROOF_RISK_TABLE), 244)
+        self.assertEqual(v2.ROOF_RISK_TABLE_ASOF, "2026-12-28")
+        self.assertEqual(len(v2.ROOF_RISK_TABLE), 248)
 
     def test_official_input_and_empty_quiet_seed_subprocess(self):
         official_bytes = (ROOT / "input.json").read_bytes()
@@ -3426,17 +3435,49 @@ class T20RoofNV(unittest.TestCase):
         for i, s in enumerate(syms[:25]):
             self.assertLess(abs(out[f"{BN}:{s}"][3] - (D(i) - mean_y)), D("1e-10"))
 
+    def test_risk_table_refreshed_to_20261228_with_init(self):
+        self.assertEqual(v2.ROOF_RISK_TABLE_ASOF, "2026-12-28")
+        self.assertEqual(len(v2.ROOF_RISK_TABLE), 248)
+        for sym in ("INITUSDT", "PHAUSDT", "BTCUSDT", "牛来USDT", "币安人生USDT"):
+            self.assertIn(sym, v2.ROOF_RISK_TABLE)
+
     def test_hot_swap_closes_non_dual_spot_orphan_but_preserves_stale_dual_spot_roof(self):
-        # 1. Held leg with NO Binance USDC spot market -> closed cleanly (quantity "0")
-        # 2. Held real dual-spot leg whose volume_end_ms is stale -> NOT closed (protected)
+        # v2.5.2 F1:
+        # A1. 1-leg missing-spot on off-phase (not phase=2) -> preserved (no panic close on 1-frame outage)
+        # A2. 1-leg missing-spot on judging hour (phase=2 UTC) -> closed ("0")
+        # A3. Oversized book (>20 legs incl. orphan) on off-phase -> orphan closed ("0")
+        # B.  Held real dual-spot leg whose volume_end_ms is 30h stale -> preserved
         quotes = roof_market(n=42)
         end_fresh = quotes[0]["volume_end_ms"]
         end_stale = NOW - 30 * v2.HOUR_MS
-        # Case A: orphan perp with no dual-spot market
         orphan_q = perp(f"{BN}:ORPHUSDT", "u:orph", "10", vol="50000000", volume_end_ms=end_fresh)
-        rc, out, err = cli(json.dumps(snap([position_of(orphan_q, "-1000")], quotes + [orphan_q])).encode())
+
+        # Case A1: off-phase 1-leg orphan -> preserved
+        off_now = ((NOW // (24 * v2.HOUR_MS)) * 24 + 18) * v2.HOUR_MS
+        off_q = [dict(q, as_of_ms=off_now, volume_end_ms=off_now) for q in quotes]
+        off_orph = dict(orphan_q, as_of_ms=off_now, volume_end_ms=off_now)
+        rc, out, err = cli(json.dumps(snap([position_of(off_orph, "-1000")], off_q + [off_orph], now=off_now)).encode())
         self.assertEqual((rc, err), (0, b""))
-        self.assertEqual({t["instrument"]: t["quantity"] for t in json.loads(out)["targets"]}, {f"{BN}:ORPHUSDT": "0"})
+        self.assertEqual({t["instrument"]: t["quantity"] for t in json.loads(out)["targets"]}, {f"{BN}:ORPHUSDT": "-1000"})
+
+        # Case A2: judging hour (phase=2 UTC) 1-leg orphan -> closed (omitted in default mode) and the basket opens
+        judge_now = ((NOW // (24 * v2.HOUR_MS)) * 24 + 2) * v2.HOUR_MS
+        jq = [dict(q, as_of_ms=judge_now, volume_end_ms=judge_now) for q in quotes]
+        j_orph = dict(orphan_q, as_of_ms=judge_now, volume_end_ms=judge_now)
+        rc, out, err = cli(json.dumps(snap([position_of(j_orph, "-1000")], jq + [j_orph], now=judge_now)).encode())
+        self.assertEqual((rc, err), (0, b""))
+        jtmap = {t["instrument"]: t["quantity"] for t in json.loads(out)["targets"]}
+        self.assertNotIn(f"{BN}:ORPHUSDT", jtmap)
+        self.assertEqual(sum(1 for q in jtmap.values() if D(q) != 0), 20)
+
+        # Case A3: oversized book (>20 legs) on off-phase -> orphan closed
+        perp_quotes = [q for q in off_q if not q["instrument"].startswith("binance:spot:")][:21]
+        pos_22 = [position_of(q, "-100") for q in perp_quotes] + [position_of(off_orph, "-1000")]
+        rc, out, err = cli(json.dumps(snap(pos_22, off_q + [off_orph], now=off_now)).encode())
+        self.assertEqual((rc, err), (0, b""))
+        tmap = {t["instrument"]: t["quantity"] for t in json.loads(out)["targets"]}
+        self.assertNotIn(f"{BN}:ORPHUSDT", tmap)
+        self.assertLessEqual(sum(1 for q in tmap.values() if D(q) != 0), 20)
 
         # Case B: held R01USDT HAS both spot quotes, but its volume_end_ms is 30h stale (>26h) -> preserved!
         stale_quotes = []
