@@ -2236,6 +2236,13 @@ class RoofCrossSection(X2CrossSection):
     name = "ROOF"
     tag = "roof"
 
+    def cut_share(self, group, ctx):
+        share, why = super().cut_share(group, ctx)
+        return (ZERO, "") if self.cfg.get("_freeze") and why == "roof_rank_exit" else (share, why)
+
+    def proposals(self, ctx):
+        return [] if self.cfg.get("_freeze") else super().proposals(ctx)
+
     def basket(self, rows, mine, equity, hour):
         cfg = self.cfg
         return roof_basket(rows, mine, equity, hour, D(str(cfg["budget"])), cfg["phase"], int(cfg["period_h"]), D(str(cfg["min_leg_usd"])))
@@ -2850,6 +2857,7 @@ def plan(state, config=None, log=None, budget=None) -> Decision:
     groups = held_groups(state)
     classify(groups, adapters, ctx)
     ctx.groups = groups
+    start = len(log)
     notes = {}
     cuts = requested_cuts(state, groups, adapters, ctx, notes)
     log.extend(("cut", name + ":" + why) for name, why in sorted(notes.items()))
@@ -2870,6 +2878,15 @@ def plan(state, config=None, log=None, budget=None) -> Decision:
     ladder_cut = any(why in ("lock", "red", "red_cap", "orange", "platform_gross", "total_cap_drift") for why in notes.values())
     ladder_cut = ladder_cut or ctx.dd_state in ("cut", "over")      # v2.4: nor on a call that meets the drawdown ceiling
     adds = {} if tier >= 2 or ladder_cut else plan_entries(state, adapters, groups, cut_targets, cut_cost, ctx, log)
+    if tier < 3 and "roof_rank_exit" in notes.values() and not config["ROOF"].get("_freeze"):
+        b, _, old, _ = ctx._x2["ROOF"]
+        roof = next(a for a in adapters if a.name == "ROOF")
+        paused_here = tier >= 2 or ladder_cut or engine_paused(roof, groups, state.equity - cut_cost, state)
+        planned = {k: v for k, v in b.items() if k not in old}
+        partial = any(adds.get(k, ZERO) * v <= 0 or abs(adds[k]) + QTY_STEP < abs(v) * D("0.90") for k, v in planned.items())
+        if len(old) <= 20 and (paused_here or partial):
+            log[start:] = [("ROOF", "freeze_incomplete")]
+            return plan(state, dict(config, ROOF=dict(config["ROOF"], _freeze=True)), log, budget)
     if not adds:
         return Decision(cut_targets, reduce_only=True) if cut_targets else Decision(held)
     book = dict(held)

@@ -3364,6 +3364,9 @@ class T19PromotedDefaults(unittest.TestCase):
         self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["budget"], 0.15)
         self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["name_cap"], 0.025)
         self.assertFalse(PROMOTED_ENGINE_CONFIG["ROOF"]["neutralize_nv"])
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["pause_new_dd_bp"], 100)
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["engine_stop"], 0.006)
+        self.assertEqual(PROMOTED_ENGINE_CONFIG["ROOF"]["loss_budget"], 0.003)
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X1A"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X5"]["enabled"])
         self.assertFalse(PROMOTED_ENGINE_CONFIG["X2"]["enabled"])
@@ -3373,6 +3376,7 @@ class T19PromotedDefaults(unittest.TestCase):
         self.assertTrue(PROMOTED_DD_BUDGET["enabled"])
         self.assertTrue(PROMOTED_DD_BUDGET["respect_step_cap"])
         self.assertEqual(PROMOTED_DD_BUDGET["stress"], 0.095)
+        self.assertEqual(PROMOTED_DD_BUDGET["regrow_min"], 0.035)
         self.assertEqual(v2.ROOF_RISK_TABLE_ASOF, "2026-12-28")
         self.assertEqual(len(v2.ROOF_RISK_TABLE), 248)
 
@@ -3396,6 +3400,106 @@ class T19PromotedDefaults(unittest.TestCase):
         self.assertEqual((rc, err), (0, b""))
         tgts = json.loads(out)["targets"]
         self.assertEqual(tgts, [{"instrument": f"{BN}:BTCUSDT", "quantity": "0.00025"}])
+
+    def test_v254_freeze_incomplete_roof_rotation_preserves_symmetry_and_hard_exits(self):
+        # Build a 20-leg ROOF basket inside the top-40 volume pool (R01..R10 long, R31..R40 short),
+        # then rotate the scores within the top-40 pool on judging hour (phase=2 UTC) so 6-10 names
+        # on each side exit via roof_rank_exit and brand-new non-held replacements fill every slot.
+        judge_now = ((NOW // (24 * v2.HOUR_MS)) * 24 + 2) * v2.HOUR_MS
+        q_open = roof_market(now=judge_now, n=44)
+        q_map = {q["instrument"]: q for q in q_open}
+        held = (
+            [position_of(q_map[f"{BN}:R{i:02d}USDT"], "7500") for i in range(1, 11)]
+            + [position_of(q_map[f"{BN}:R{i:02d}USDT"], "-7500") for i in range(31, 41)]
+        )
+
+        def rot_ratio(i):
+            # New top-10 longs: R11..R20 (centre); old longs R01..R10 drop to rank 21..30 (exit band)
+            # New bottom-10 shorts: R21..R30 (tiny); old shorts R31..R40 move to rank 11..20 (exit band)
+            if 11 <= i <= 20:
+                return D("0.10") - D(i - 10) / 100000
+            if 21 <= i <= 30:
+                return D("0.01") / (i + 10)
+            if 1 <= i <= 10:
+                return D("0.05") - D(i) / 1000
+            return D("0.16") + D(i) / 1000
+
+        q_rot = roof_market(now=judge_now, n=44, ratio=rot_ratio)
+        saved_dd = dict(v2.DD_BUDGET)
+        try:
+            v2.DD_BUDGET.clear()
+            v2.DD_BUDGET.update(PROMOTED_DD_BUDGET)
+
+            def run_case(equity, upnl_override=None, positions=held, quotes=q_rot):
+                pos = [dict(p) for p in positions]
+                if upnl_override:
+                    for p in pos:
+                        if p["instrument"] in upnl_override:
+                            p["unrealized_pnl"] = upnl_override[p["instrument"]]
+                s = snap(pos, quotes, equity=equity, peak="10000000", now=judge_now)
+                st = v2.parse_snapshot(s)
+                log = []
+                dec = v2.plan(st, copy.deepcopy(PROMOTED_ENGINE_CONFIG), log)
+                wire = json.loads(v2.finalize(dec, st))
+                return wire, log
+
+            # 1. Green judging hour (DD=0%): rotates cleanly (10L/10S), no freeze_incomplete.
+            wire_g, log_g = run_case("10000000")
+            self.assertNotIn(("ROOF", "freeze_incomplete"), log_g)
+            self.assertNotIn("reduce_only", wire_g)
+            bg = {t["instrument"]: D(t["quantity"]) for t in wire_g["targets"]}
+            self.assertEqual((sum(1 for q in bg.values() if q > 0), sum(1 for q in bg.values() if q < 0)), (10, 10))
+            self.assertGreater(len(set(bg) - {p["instrument"] for p in held}), 5)
+
+            # 2. Yellow (DD=1.05%): freezes incomplete rotation, holds all 20 legs (10L/10S), full book.
+            wire_y, log_y = run_case("9895000")
+            self.assertIn(("ROOF", "freeze_incomplete"), log_y)
+            self.assertNotIn("reduce_only", wire_y)
+            by = {t["instrument"]: D(t["quantity"]) for t in wire_y["targets"]}
+            self.assertEqual(by, {p["instrument"]: D(p["quantity"]) for p in held})
+
+            # 3. engine_open_loss at DD=0.65% (-$65k total unrealized PnL): freezes symmetrically.
+            upnl_65 = {p["instrument"]: "-3250" for p in held}
+            wire_e, log_e = run_case("9935000", upnl_override=upnl_65)
+            self.assertIn(("ROOF", "freeze_incomplete"), log_e)
+            self.assertNotIn("reduce_only", wire_e)
+            be = {t["instrument"]: D(t["quantity"]) for t in wire_e["targets"]}
+            self.assertEqual(be, {p["instrument"]: D(p["quantity"]) for p in held})
+
+            # 4. Orange (DD=1.60%): suppresses roof_rank_exit and halves ALL 20 legs symmetrically.
+            wire_o, log_o = run_case("9840000")
+            self.assertIn(("ROOF", "freeze_incomplete"), log_o)
+            self.assertIs(wire_o.get("reduce_only"), True)
+            self.assertEqual(len(wire_o["targets"]), 20)
+            for t in wire_o["targets"]:
+                self.assertEqual(abs(D(t["quantity"])), D("3750"))
+            self.assertFalse(any("roof_rank_exit" in msg for _, msg in log_o))
+
+            # 5. Hard exits NOT suppressed:
+            # 5a. loss_budget (-0.30% on 1 short leg = -$30k) closes that leg even during freeze.
+            wire_lb, log_lb = run_case("9895000", upnl_override={f"{BN}:R40USDT": "-31000"})
+            self.assertIn(("ROOF", "freeze_incomplete"), log_lb)
+            self.assertIs(wire_lb.get("reduce_only"), True)
+            blb = {t["instrument"]: D(t["quantity"]) for t in wire_lb["targets"]}
+            self.assertEqual(blb.get(f"{BN}:R40USDT"), D(0))
+            self.assertEqual(len(blb), 1)  # sparse reduce_only closes only the stopped leg
+
+            # 5b. Red (DD=2.15%): flattens entire book.
+            wire_r, _ = run_case("9785000")
+            self.assertIs(wire_r.get("reduce_only"), True)
+            br = {t["instrument"]: D(t["quantity"]) for t in wire_r["targets"]}
+            self.assertEqual(len(br), 20)
+            self.assertTrue(all(q == 0 for q in br.values()))
+
+            # 5c. Legacy oversized book (>20 legs) still trims down cleanly even in yellow.
+            q_rot_map = {q["instrument"]: q for q in q_rot}
+            extra = position_of(q_rot_map[f"{BN}:R42USDT"], "500")
+            wire_ov, log_ov = run_case("9895000", positions=held + [extra])
+            self.assertNotIn(("ROOF", "freeze_incomplete"), log_ov)
+            self.assertIs(wire_ov.get("reduce_only"), True)
+        finally:
+            v2.DD_BUDGET.clear()
+            v2.DD_BUDGET.update(saved_dd)
 
 
 class T20RoofNV(unittest.TestCase):
